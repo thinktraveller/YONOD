@@ -139,11 +139,12 @@ the explicit `--config` command below is the engineering smoke interface.
 
 ## Standard YAML generation
 
-The two entry scripts have distinct roles: `generate_yaml_config.py` prepares
-and validates standard schema-2 configurations without modeling; `yonod.py`
-validates the prepared YAML and runs `features`/`train`/`all` or a dedicated
-benchmark protocol. With no arguments, `yonod.py` prompts for an existing YAML
-path. Use the generator first when starting from a new CSV.
+Use `generate_yaml_config.py` to prepare and validate schema-2 configurations.
+Use `yonod.py` for `features`, `train`, `all`, and dedicated benchmarks. Use
+`predict.py` for predictions on new samples with saved models. Both execution
+scripts prompt for the saved YAML path when started without arguments and report
+which script to use if the configuration has the other purpose. Use the generator
+first when starting from a new CSV or preparing a new prediction task.
 
 For a new CSV, start the dedicated generator from the repository root.
 Linux Bash:
@@ -173,8 +174,27 @@ provide that path at the first prompt. The test `run.yaml` files under
 `config/example/<test_name>/` are already prepared and can run directly;
 they do not need to pass through the generator.
 
-Executable run configurations use schema-2 YAML. JSON audit records and
-manifests remain supported evidence formats; they are not run configurations.
+Executable run configurations use schema-2 YAML. JSON audit records and manifests
+remain supported evidence formats.
+
+## Prediction with saved models
+
+From the repository root with `yonod` active, run `python -u generate_yaml_config.py`
+in Linux Bash or Windows Conda PowerShell and enter `predict` at the first prompt.
+Select a completed training run, a descriptor and model combination, and a saved
+model strategy. When both complete fold artifacts and a final model are available,
+select the strategy explicitly. When only fold models are available, the default
+is to average all expected folds across every repeat. `single_fold` requires the
+repeat and fold. `final` selects the saved full-development model.
+
+The generator saves `config/<task_name>.yaml`, a CSV template, and column and unit
+instructions under `result/<task_name>/feature/`. Fill in the CSV, then run
+`python -u predict.py` and supply the prediction YAML at the first prompt. Use a
+unique output root under `result/<task_name>/`, separate from the training source.
+The results and both reports are published in its `prediction/` subdirectory.
+For unattended prediction, use the platform-specific logging commands above with
+`predict.py` and the prediction YAML path. Preserve the saved training artifacts
+and the model runtime identity recorded in the source manifest.
 
 ## Platform compatibility
 

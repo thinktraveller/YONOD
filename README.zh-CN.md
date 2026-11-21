@@ -233,6 +233,7 @@ Windows 命令说明操作方法，不能据此认定各后端通过了 Windows 
 ## 进阶内容
 
 - [使用自己的 CSV](#使用自己的-csv)
+- [使用已保存模型预测](#使用已保存模型预测)
 - [配置路径与执行阶段](#配置路径与执行阶段)
 - [选择并运行检验方式](#选择并运行检验方式)
 - [逐行理解 example.yaml](#逐行理解-exampleyaml)
@@ -342,6 +343,21 @@ Copy-Item example.yaml config\my_reaction.yaml
 - 保存后仍通过 `yonod.py` 首次提示输入配置路径。
 
 原始格式样例使用12条人工记录、两折和10棵RF树，只用于轻量工程冒烟测试。研究任务需要按自己的问题确定数据量、模型设置和检验设计。
+
+### 使用已保存模型预测
+
+激活 `yonod` 后，从项目根目录运行下列命令。Linux Bash 和 Windows Conda PowerShell 的命令相同。
+
+```text
+python -u generate_yaml_config.py
+```
+
+1. 在首提示输入 `predict`。提供已完成的训练任务目录或运行清单，再选描述符和回归器。使用教学数据时，先运行上文的随机划分示例，再输入 `result/example/random_split_test`。
+2. 选择策略，并输入新的预测任务名。`fold_mean` 对所有重复中的全部预期折取逐行算术平均，只有折模型可用时默认选它。`single_fold` 使用指定重复中的一折。`final` 使用在全开发集上拟合并保存的最终模型。折模型和最终模型都可用时，需要明确选择策略。
+3. 按 `result/<任务名>/feature/prediction_fields.md` 中的列名和单位填写同目录的 `prediction_input.csv`。每行使用唯一 ID，并提供模型所需的列。模型训练时使用了产物 SMILES，预测时也要填写。OHE 类别请填训练数据整理后的实际文本。实测标签可省略，预测时会忽略该列。
+4. 运行 `python -u predict.py`，在首提示提供生成的 `config/<任务名>.yaml`。按输入行序排列的预测值见 `result/<任务名>/prediction/predictions.csv`，同目录的 `run_manifest.yaml`、`report.html` 和 `report.md` 记录所选模型与原目标尺度。
+
+生成器负责准备和校验文件。训练与评估 YAML 交给 `yonod.py`，预测 YAML 交给 `predict.py`。执行失败时，根据报错核对列名、样本 ID、单位、模型成员或运行环境。成功结果受覆盖保护。另做一批预测时使用新任务名。
 
 ### 配置路径与执行阶段
 
@@ -952,7 +968,7 @@ Remove-Item Env:HF_ENDPOINT, Env:HF_HUB_DISABLE_XET -ErrorAction SilentlyContinu
 ### 开发与验证一个改动
 
 - 先阅读 [AGENTS.md](AGENTS.md)，再定位准备支持的运行流程。
-- schema-2 从 `yonod.py` 进入配置加载器，随后调用普通 `pipeline/` 或专用 `benchmark/` 适配器。
+- `yonod.py` 读取 schema-2 建模配置并调用普通 `pipeline/` 或专用 `benchmark/` 适配器。`predict.py` 读取生成器准备的 schema-2 预测配置，并调用所选已保存模型。
 - 只修改 `yonod/models/` 中的旧适配器，不能完成 schema-2 模型工厂的扩展。
 
 1. 明确新组件的输入类型、输出形状、支持参数、缺失输入处理和协议范围。配置校验与描述符计算、模型执行分开实现。
@@ -1354,8 +1370,9 @@ YONOD/
 ├── README.zh-CN.md          中文使用指南
 ├── AGENTS.md                开发与目录约定
 ├── LICENSE                  项目许可证
-├── yonod.py                 读取并执行已保存的 YAML
-├── generate_yaml_config.py  准备数据、生成和校验 YAML，不建模
+├── yonod.py                 读取 YAML 并执行特征、训练与评估
+├── generate_yaml_config.py  准备和校验 YAML 及预测模板
+├── predict.py               使用已保存的模型预测新样本
 ├── example.yaml             完整 schema-2 格式与工程冒烟测试
 ├── requirements.txt         依赖清单；PyTorch 先单独安装
 ├── example/                 冒烟测试输入与审计记录

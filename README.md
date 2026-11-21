@@ -221,6 +221,7 @@ Invoke-Item .\result\example\random_split_test\report\report.html
 ## Advanced content
 
 - [Use your own reaction table](#use-your-own-reaction-table)
+- [Predict with a saved model](#predict-with-a-saved-model)
 - [Configuration paths and execution stages](#configuration-paths-and-execution-stages)
 - [Choose and run an evaluation workflow](#choose-and-run-an-evaluation-workflow)
 - [Read example.yaml line by line](#read-exampleyaml-line-by-line)
@@ -350,6 +351,21 @@ Copy-Item example.yaml config\my_reaction.yaml
 - Set `outputs.root` to `./result/my_reaction` and `artifacts.output_dir` to `./result/my_reaction/feature`, retaining `outputs.report_formats: [html, markdown]`.
 - The original file is a two-fold, 12-record Morgan/RF smoke configuration with 10 trees; its settings are not research recommendations.
 - Launch your edited file through the same `yonod.py` prompt.
+
+### Predict with a saved model
+
+Activate `yonod` and run the following from the YONOD root in Linux Bash or Windows Conda PowerShell.
+
+```text
+python -u generate_yaml_config.py
+```
+
+1. Enter `predict` at the first prompt. Supply the completed training task directory or its run manifest, then select a descriptor and regressor. To try this with teaching data, first run the random-split example above and enter `result/example/random_split_test`.
+2. Select a model strategy and enter a new prediction task name. `fold_mean` averages the predictions of all expected folds across every repeat. It is the default when only fold models are available. `single_fold` uses the repeat and fold you specify. `final` uses a saved model fitted on the full development set. When both fold and final models are available, choose a strategy explicitly.
+3. Fill in `result/<task_name>/feature/prediction_input.csv`. Use the columns and input units listed in `prediction_fields.md` alongside it. Provide a distinct ID per row and all inputs required by the selected model, including product SMILES if used in training. Enter OHE categories as they appeared after training data preparation. The measured target column is optional and is ignored during inference.
+4. Run `python -u predict.py` and enter the generated `config/<task_name>.yaml` at the first prompt. Open `result/<task_name>/prediction/predictions.csv` for results in input row order. `run_manifest.yaml`, `report.html`, and `report.md` in the same directory record the model selection and the original target scale.
+
+The generator prepares or validates files. Run training and evaluation YAML through `yonod.py`, and prediction YAML through `predict.py`. If validation fails, check the reported column, sample ID, unit, model member, or runtime dependency. A successful result is protected from overwrite. Use a new task name for a separate batch.
 
 ### Configuration paths and execution stages
 
@@ -960,7 +976,7 @@ The three commands restore `WEIGHTS/FISD/`, `WEIGHTS/chemical_vae/` and `WEIGHTS
 ### Develop and verify a change
 
 - Start from [AGENTS.md](AGENTS.md) and the implementation for the workflow you intend to support.
-- The schema-2 runtime goes from `yonod.py` to the configuration loader, then to ordinary `pipeline/` stages or a dedicated `benchmark/` adapter.
+- `yonod.py` loads schema-2 modeling configurations and runs the ordinary `pipeline/` stages or a dedicated `benchmark/` adapter. `predict.py` loads the schema-2 prediction configuration prepared by `generate_yaml_config.py` and runs the selected saved models.
 - Editing an older adapter under `yonod/models/` alone does not extend the schema-2 model factory.
 
 1. Define the new provider's input type, output shape, supported parameters, missing-input behavior and protocol support.
@@ -1405,8 +1421,9 @@ YONOD/
 ├── README.zh-CN.md          Chinese user guide
 ├── AGENTS.md                Development and directory conventions
 ├── LICENSE                  Project license
-├── yonod.py                 Launch and execute a saved YAML
-├── generate_yaml_config.py  Prepare and validate YAML without modeling
+├── yonod.py                 Run features, training and evaluation from YAML
+├── generate_yaml_config.py  Prepare and validate YAML and prediction templates
+├── predict.py               Predict new rows with a saved model
 ├── example.yaml             Complete schema-2 format and engineering smoke
 ├── requirements.txt         Dependencies; install PyTorch separately first
 ├── example/                 Smoke-test inputs and audit records
