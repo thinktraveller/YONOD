@@ -176,6 +176,7 @@ def _production_feature_computer(
     smiles_roles: Mapping[str, Sequence[str]],
     *,
     config_path: Path | None = None,
+    reject_invalid_components: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, Mapping[str, Any] | None]:
     """Delegate static generation to the existing production feature builder."""
     from yonod.universal.feature_builder import build_universal_features
@@ -199,6 +200,7 @@ def _production_feature_computer(
             "feature_spec": spec.to_dict(),
             "_chemical_vae_diagnostic_sink": diagnostic_sink,
         },
+        reject_invalid_components=reject_invalid_components,
     )
     diagnostics: Mapping[str, Any] | None = None
     if diagnostic_sink is not None:

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 import sys
-from typing import Any, List, Optional, Tuple, Dict
+from typing import Any, List, Optional, Sequence, Tuple, Dict
 
 import numpy as np
 import pandas as pd
@@ -110,6 +110,8 @@ def build_universal_features(
     smiles_roles: Optional[Dict[str, List[str]]] = None,
     mode: str = "concat",
     descriptor_config: Optional[Dict[str, object]] = None,
+    *,
+    reject_invalid_components: bool = False,
 ) -> Tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
     """计算 SMILES 描述符矩阵与原始数值矩阵（支持三分类角色）。
 
@@ -126,6 +128,7 @@ def build_universal_features(
                       默认 'concat'。
         descriptor_config: 描述符专用参数。论文式 ``mfp`` 使用 radius、fp_size
                            及 raw_csv_value 输入策略；其余描述符保持旧行为。
+        reject_invalid_components: 预测时拒绝任一无法编码的非空组分。空组分仍采用原语义。
 
     Returns:
         X_smiles  : ndarray shape (n_valid, n_smiles_cols * desc_dim) 或 (n_valid, desc_dim)
@@ -145,6 +148,12 @@ def build_universal_features(
     if diagnostic_sink is not None and not isinstance(diagnostic_sink, list):
         raise ValueError("_chemical_vae_diagnostic_sink 必须是 list")
     n = len(df)
+    invalid = np.zeros(n, dtype=bool) if reject_invalid_components else None
+
+    def record_invalid(values: Sequence[Any], mask: np.ndarray) -> None:
+        if invalid is not None:
+            present = np.asarray([isinstance(value, str) and bool(value.strip()) for value in values], dtype=bool)
+            invalid[:] |= present & ~np.asarray(mask, dtype=bool)
 
     # The YieldSmarter profile is component-wise count Morgan over raw CSV
     # values.  Ordinary MFP uses the common concat lifecycle below (including
@@ -178,16 +187,21 @@ def build_universal_features(
                 if column not in df.columns:
                     raise KeyError(f"DataFrame 中未找到 SMILES 列 {column!r}")
                 raw_values = ["" if pd.isna(value) else str(value) for value in df[column].tolist()]
-                features, _mask = descriptor.featurize(raw_values)
+                features, mask = descriptor.featurize(raw_values)
+                record_invalid(raw_values, mask)
                 blocks.append(features)
             X_smiles = np.concatenate(blocks, axis=1)
-            row_mask = np.ones(n, dtype=bool)
+            row_mask = ~invalid if invalid is not None else np.ones(n, dtype=bool)
+            if invalid is not None:
+                X_smiles = X_smiles[row_mask]
             X_numeric: Optional[np.ndarray] = None
             if numeric_cols:
                 missing = [column for column in numeric_cols if column not in df.columns]
                 if missing:
                     raise KeyError(f"DataFrame 中未找到数值列：{missing}")
                 X_numeric = df[numeric_cols].to_numpy(dtype=np.float32)
+                if invalid is not None:
+                    X_numeric = X_numeric[row_mask]
             return X_smiles, X_numeric, row_mask
 
     # --- 根据描述符类型选择使用的列 ---
@@ -261,11 +275,15 @@ def build_universal_features(
                     normed = _norm(val)
                     if normed:
                         parts.append(normed)
+                    elif invalid is not None:
+                        invalid[idx] = True
             # 用点分隔符连接所有非空 SMILES
             combined_smiles.append(".".join(parts) if parts else "")
 
         # 一次性调用描述符
         X_smiles_full, row_mask = descriptor.featurize(combined_smiles)
+        if invalid is not None:
+            row_mask &= ~invalid
         X_smiles = X_smiles_full[row_mask]
 
     else:
@@ -277,8 +295,8 @@ def build_universal_features(
         for col in cols_to_use:
             if col not in df.columns:
                 raise KeyError(f"DataFrame 中未找到 SMILES 列 {col!r}")
+            raw_values = df[col].tolist()
             if desc_name.lower() == "chemical_vae":
-                raw_values = df[col].tolist()
                 smiles_list = [s if isinstance(s, str) else "" for s in raw_values]
             else:
                 smiles_list = [
@@ -286,6 +304,7 @@ def build_universal_features(
                     for s in df[col].fillna("").tolist()
                 ]
             feats, mask = descriptor.featurize(smiles_list)
+            record_invalid(raw_values, mask)
             if desc_name.lower() == "chemical_vae" and diagnostic_sink is not None:
                 records = getattr(descriptor, "last_diagnostics", None)
                 if not isinstance(records, list) or len(records) != n:
@@ -310,6 +329,8 @@ def build_universal_features(
 
         # 拼接多列描述符，只保留 valid 行
         X_smiles_full = np.concatenate(col_blocks, axis=1)  # (n, n_cols * d)
+        if invalid is not None:
+            row_mask &= ~invalid
         X_smiles = X_smiles_full[row_mask]
 
     # --- 数值辅助列 ---

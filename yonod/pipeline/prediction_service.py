@@ -91,6 +91,7 @@ def _member_predictions(source, member, frame, units, ids) -> np.ndarray:
         kwargs = {
             "input_units": units,
             "descriptor_config_path": member.descriptor_config_path,
+            "reject_invalid_components": True,
         }
         if source.strict:
             kwargs.update(descriptor=source.descriptor, model=source.model)

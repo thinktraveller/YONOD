@@ -124,6 +124,7 @@ def predict_saved_fold(
     fold: int,
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
+    reject_invalid_components: bool = False,
 ) -> pd.DataFrame:
     """Predict from raw named columns using one immutable fold's fitted state.
 
@@ -136,6 +137,7 @@ def predict_saved_fold(
         run_dir, frame, bundle_reference=f"model_bundles/repeat-{repeat:02d}-fold-{fold:02d}.yaml",
         repeat=repeat, fold=fold, input_units=input_units,
         descriptor_config_path=descriptor_config_path,
+        reject_invalid_components=reject_invalid_components,
     )
 
 
@@ -145,12 +147,14 @@ def predict_saved_final(
     *,
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
+    reject_invalid_components: bool = False,
 ) -> pd.DataFrame:
     """Predict from the explicitly trained full-development final model."""
     return _predict_saved_ordinary(
         run_dir, frame, bundle_reference="model_bundles/final.yaml",
         repeat=None, fold=None, input_units=input_units,
         descriptor_config_path=descriptor_config_path,
+        reject_invalid_components=reject_invalid_components,
     )
 
 
@@ -159,6 +163,7 @@ def _predict_saved_ordinary(
     repeat: int | None, fold: int | None,
     input_units: Mapping[str, str] | None,
     descriptor_config_path: Path | str | None,
+    reject_invalid_components: bool,
 ) -> pd.DataFrame:
     root = Path(run_dir).resolve()
     bundle_path = _within(root, bundle_reference)
@@ -222,7 +227,10 @@ def _predict_saved_ordinary(
             raise PredictionContractError("chemical_vae 预测需提供原始 YAML 路径以定位经验证资产")
         source = Path(descriptor_config_path) if descriptor_config_path is not None else config_path
         roles = bundle.get("descriptor_roles") or {"reactant": columns, "product": [], "other": []}
-        matrix, valid, _ = _production_feature_computer(spec, frame, columns, roles, config_path=source)
+        matrix, valid, _ = _production_feature_computer(
+            spec, frame, columns, roles, config_path=source,
+            reject_invalid_components=reject_invalid_components,
+        )
         _require_encodable_rows(frame, valid, sample_ids)
         descriptor = np.asarray(matrix, dtype=float)
     else:
@@ -272,6 +280,7 @@ def predict_saved_strict_fold(
     fold: int,
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
+    reject_invalid_components: bool = False,
     _purpose: str = "outer_fold",
 ) -> pd.DataFrame:
     """Load a strict HPO fold bundle and predict raw rows without refitting."""
@@ -378,6 +387,7 @@ def predict_saved_strict_fold(
         matrix, valid, _ = _production_feature_computer(
             spec, frame, columns, smiles_roles,
             config_path=Path(descriptor_config_path) if descriptor_config_path is not None else bundle_path,
+            reject_invalid_components=reject_invalid_components,
         )
         _require_encodable_rows(frame, valid, sample_ids)
         descriptor_matrix = np.asarray(matrix, dtype=float)
@@ -420,10 +430,12 @@ def predict_saved_strict_final(
     *, descriptor: str, model: str,
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
+    reject_invalid_components: bool = False,
 ) -> pd.DataFrame:
     """Load only an explicit full-development strict final model."""
     return predict_saved_strict_fold(
         task_root, frame, descriptor=descriptor, model=model, repeat=0, fold=0,
         input_units=input_units, descriptor_config_path=descriptor_config_path,
+        reject_invalid_components=reject_invalid_components,
         _purpose="final_model",
     )
