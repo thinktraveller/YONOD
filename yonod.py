@@ -57,6 +57,19 @@ from yonod.descriptors.registry import (
 def _run_schema2_config(config_path: Path, requested_stage: Optional[str]) -> int:
     """Dispatch the public schema-2 YAML interface without legacy JSON state."""
     from yonod.config.loader import ConfigLoadError, load_run_config
+
+    try:
+        loaded = load_run_config(config_path)
+        stage = str(loaded.effective["stage"])
+        if requested_stage is not None and requested_stage != stage:
+            raise ConfigLoadError(
+                f"--stage={requested_stage!r} 与 YAML 声明的 stage={stage!r} 不一致；"
+                "请修改 YAML 后重新运行，避免 CLI 隐式改变实验身份"
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[error] YAML 运行配置失败：{exc}", file=sys.stderr)
+        return 1
+
     from yonod.pipeline.features import FeatureServiceError, run_features
     from yonod.pipeline.training import TrainingServiceError, run_all, run_train
     from yonod.pipeline.reporting import ReportServiceError, rebuild_schema2_summary_report
@@ -80,13 +93,6 @@ def _run_schema2_config(config_path: Path, requested_stage: Optional[str]) -> in
             print(f"[warn] 最终报告生成失败（训练结果仍有效）：{exc}", file=sys.stderr)
 
     try:
-        loaded = load_run_config(config_path)
-        stage = str(loaded.effective["stage"])
-        if requested_stage is not None and requested_stage != stage:
-            raise ConfigLoadError(
-                f"--stage={requested_stage!r} 与 YAML 声明的 stage={stage!r} 不一致；"
-                "请修改 YAML 后重新运行，避免 CLI 隐式改变实验身份"
-            )
         if stage == "benchmark":
             # Dedicated benchmark adapters enforce their own split/recovery
             # contracts. Never send them through the ordinary KFold services.
