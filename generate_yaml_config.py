@@ -77,7 +77,12 @@ def step1_collect_basic_info(*, config_generation_only: bool = False) -> Dict:
     is_config_file = False
 
     while True:
-        file_path = input("\n请输入数据集路径(CSV)或配置文件路径(schema-2 YAML): ").strip()
+        prompt = "\n请输入数据集路径(CSV)或配置文件路径(schema-2 YAML)"
+        if config_generation_only:
+            prompt += "，或输入 predict 使用已有模型"
+        file_path = input(prompt + ": ").strip()
+        if config_generation_only and file_path.lower() == "predict":
+            return {"prepare_prediction": True}
 
         if not os.path.exists(file_path):
             print("[X] 文件不存在,请重新输入")
@@ -2465,7 +2470,16 @@ def validate_config_file(config_path: str) -> bool:
     """
     try:
         from yonod.config.contracts import resolve_config_path
-        from yonod.config.loader import load_run_config
+        from yonod.config.loader import load_prediction_config, load_run_config, load_yaml_mapping
+
+        if load_yaml_mapping(config_path).get("purpose") == "predict":
+            from yonod.pipeline.prediction_sources import select_prediction_members
+
+            prediction = load_prediction_config(config_path)
+            source, strategy, members, _ = select_prediction_members(prediction)
+            print(f"[OK] 预测配置验证通过：{source.descriptor} × {source.model}，{strategy}，{len(members)} 个成员")
+            print(f"    输入 CSV: {prediction.input_csv}")
+            return True
 
         loaded = load_run_config(Path(config_path))
         # ``stage: benchmark`` has additional protocol invariants that are
@@ -2494,6 +2508,116 @@ def validate_config_file(config_path: str) -> bool:
         return False
 
 
+def _prepare_prediction_files() -> int:
+    """Prepare a model-specific blank CSV and validated YAML without inference."""
+    import csv
+
+    from yonod.config.contracts import validate_prediction_config
+    from yonod.config.loader import load_prediction_config
+    from yonod.pipeline.prediction_sources import PredictionContractError, discover_sources, inspect_members
+
+    run_path = input("请输入本地训练任务目录或运行清单路径: ").strip()
+    if not run_path:
+        raise ValueError("请提供本地训练任务目录或运行清单路径")
+    sources = discover_sources(run_path)
+    for index, source in enumerate(sources, start=1):
+        print(f"  {index}. {source.descriptor} × {source.model} ({source.protocol})")
+    item = input("请选择模型组合序号（只有一个组合时可回车）: ").strip()
+    index = int(item or "1") if item or len(sources) == 1 else 0
+    if not 1 <= index <= len(sources):
+        raise ValueError("请选择列出的唯一模型组合序号")
+    source = sources[index - 1]
+    availability = inspect_members(source)
+    for (repeat, fold), reason in availability.fold_issues.items():
+        print(f"  repeat={repeat} fold={fold} 不可用：{reason}")
+    if availability.folds:
+        labels = ", ".join(f"{repeat}/{fold}" for repeat, fold in availability.folds)
+        print(f"  single_fold 可用：{labels}（repeat/fold）")
+    try:
+        _, group = availability.select("fold_mean")
+        print(f"  fold_mean 可用：{len(group)} 个折")
+    except PredictionContractError as exc:
+        print(f"  fold_mean：{exc}")
+    print("  final 可用" if availability.final else f"  final 不可用：{availability.final_issue}")
+    if not availability.folds and availability.final is None:
+        raise ValueError("所选训练组合无可用模型")
+    strategy = input("请选择 fold_mean、single_fold 或 final（仅有折时可回车使用完整折均值）: ").strip()
+    repeat = fold = None
+    if strategy == "single_fold":
+        repeat = int(input("请输入 repeat 编号: ").strip())
+        fold = int(input("请输入 fold 编号: ").strip())
+    strategy, members = availability.select(strategy or None, repeat, fold)
+    columns = members[0].inputs
+
+    repository = Path(__file__).resolve().parent
+    name = input("请输入独立的预测任务名称: ").strip()
+    root = repository / "result" / name
+    config = repository / "config" / f"{name}.yaml"
+    feature = root / "feature"
+    table = feature / "prediction_input.csv"
+    field_guide = feature / "prediction_fields.md"
+    source_selection = {
+        "run_manifest": _config_path_reference(source.manifest_path, config.parent),
+        "descriptor": source.descriptor, "model": source.model, "strategy": strategy,
+    }
+    if repeat is not None:
+        source_selection.update(repeat=repeat, fold=fold)
+    payload = validate_prediction_config({
+        "schema_version": "2.0", "purpose": "predict", "project_name": name, "source": source_selection,
+        "input": {"csv": _config_path_reference(table, config.parent), "units": columns.units},
+        "outputs": {"root": _config_path_reference(root, config.parent)},
+    })
+    if (root == source.task_root or root in source.task_root.parents or source.task_root in root.parents):
+        raise ValueError("预测结果目录与源训练任务重合")
+    if config.exists() or root.exists():
+        raise FileExistsError(f"预测任务名称已使用：{config} 或 {root}；请输入新任务名称")
+    for parent in (root.parent, config.parent):
+        if parent.resolve() != parent:
+            raise ValueError(f"任务目录不能通过符号链接离开仓库：{parent}")
+        parent.mkdir(exist_ok=True)
+
+    def markdown(value: str) -> str:
+        return value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+    text = [
+        "# 预测输入字段", "", f"组合：{source.descriptor} × {source.model}。策略：{strategy}。", "",
+        f"原始目标为 `{columns.target}`。单位：{columns.target_unit or '未声明'}。"
+        f"数值尺度：{columns.target_scale or '未声明'}。预测输入可省略实测目标。", "",
+        "| CSV 列 | 用途 | 输入单位 | 缺失策略 |", "| --- | --- | --- | --- |",
+        f"| {markdown(columns.id_column)} | 样本 ID（唯一非空文本） |  |  |",
+    ]
+    roles = {"reactant": "反应物", "product": "产物", "other": "其他组分", "molecule": "分子输入",
+             "categorical": "类别输入", "numeric": "数值条件"}
+    text.extend(f"| {markdown(field.name)} | {roles[field.role]} | {field.unit or ''} | {field.missing or ''} |"
+                for field in columns.fields)
+    root.mkdir()
+    created = []
+    try:
+        feature.mkdir()
+        with table.open("x", encoding="utf-8", newline="") as stream:
+            created.append(table)
+            csv.writer(stream).writerow(columns.columns)
+        with field_guide.open("x", encoding="utf-8", newline="\n") as stream:
+            created.append(field_guide)
+            stream.write("\n".join(text) + "\n")
+        with config.open("x", encoding="utf-8", newline="\n") as stream:
+            created.append(config)
+            yaml.safe_dump(payload, stream, allow_unicode=True, sort_keys=False)
+        load_prediction_config(config)
+    except BaseException:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        for directory in (feature, root):
+            if directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+        raise
+    print(f"[OK] CSV 模板: {table}")
+    print(f"[OK] 字段和单位: {field_guide}")
+    print(f"[OK] 预测 YAML: {config}")
+    print("填写 CSV 后运行 predict.py，并在首提示提供预测 YAML。")
+    return 0
+
+
 def _generate_yaml_config() -> int:
     """Prepare CSV data or validate YAML without launching modeling."""
     print("\n" + "=" * 60)
@@ -2504,6 +2628,8 @@ def _generate_yaml_config() -> int:
 
     # 步骤1: 收集基本信息
     basic_info = step1_collect_basic_info(config_generation_only=True)
+    if basic_info.get("prepare_prediction"):
+        return _prepare_prediction_files()
 
     # Existing YAML is validated only; this entrypoint never dispatches a run.
     if basic_info['is_config_file']:
@@ -2675,7 +2801,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             'calculating descriptors, fitting models, or predicting. Existing '
             'YAML input is validated only.'
         ),
-        epilog='Save config/<task>.yaml, review it, then launch yonod.py separately.',
+        epilog='Enter predict to prepare a CSV template and a saved-model prediction YAML for predict.py.',
     )
     parser.parse_args(argv)
     try:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from yonod.benchmark.layout import resolve_benchmark_output_layout
-from yonod.config.loader import load_yaml_mapping
+from yonod.config.loader import LoadedPredictionConfig, load_yaml_mapping
 from yonod.pipeline.prediction import (
     PredictionContractError, _require_bundle_runtime, _sha256_file, _verify_strict_fold_state, _within,
 )
@@ -122,13 +122,12 @@ class MemberAvailability:
     group_issue: str | None
     final: SavedMember | None
     final_issue: str | None
-    final_declared: bool
 
     def select(
         self, strategy: str | None, repeat: int | None = None, fold: int | None = None,
     ) -> tuple[str, tuple[SavedMember, ...]]:
         if strategy is None:
-            if self.final_declared or not self.expected_folds:
+            if self.final is not None or not self.expected_folds:
                 _error("请显式选择 source.strategy：fold_mean、single_fold 或 final")
             strategy = "fold_mean"
         if strategy == "final":
@@ -278,7 +277,9 @@ def _strict_context(source: PredictionSource):
     layout = resolve_benchmark_output_layout(source.root)
     split_path = _within(source.root, str((layout.manifests / "split_manifest.parquet").relative_to(source.root)))
     splits = pd.read_parquet(split_path, columns=["run_id", "split_id", "repeat", "fold"])
-    if splits.empty or set(splits.run_id) != {manifest.get("run_id")} or splits.split_id.nunique(dropna=False) != 1:
+    if (splits.empty or set(splits.run_id) != {manifest.get("run_id")} or
+            splits.split_id.nunique(dropna=False) != 1 or
+            not isinstance(splits.split_id.iloc[0], str) or not splits.split_id.iloc[0]):
         _error("严格拆分清单的运行或切分身份不唯一")
     if not all(splits[column].dtype.kind in "iu" for column in ("repeat", "fold")):
         _error("严格拆分的重复号和折号必须是整数")
@@ -303,13 +304,12 @@ def _strict_context(source: PredictionSource):
                 _error("严格最终模型状态存在重复完成项")
         except (KeyError, TypeError, PredictionContractError) as exc:
             final_issue = str(exc)
-    declared = bool(final_list or (config.get("hpo") or {}).get("final_model", {}).get("enabled"))
     original = manifest.get("source_config_path")
     original_path = Path(original).resolve() if isinstance(original, str) and Path(original).is_file() else None
     target_details = (None, None)
     if original_path and manifest.get("source_config_sha256") == _sha256_file(original_path):
         target_details = _target_details(_read(original_path), original_path, config["label_col"])
-    return expected, splits.split_id.iloc[0], layout, final_list, final_issue, declared, original_path, target_details, split_path
+    return expected, splits.split_id.iloc[0], layout, final_list, final_issue, original_path, target_details, split_path
 
 
 def _study_paths(root: Path, referenced: Mapping[str, Any], bundle: Mapping[str, Any]) -> tuple[Path, ...]:
@@ -467,6 +467,9 @@ def _strict_member(source, split, layout, original, target, split_path, repeat, 
     _check_values(bundle, {**identity, "schema_version": "yonod_strict_model_bundle/v1" if final is None else "yonod_strict_final_model_bundle/v1"}, "严格模型包")
     feature = next(item for item in config["feature_sets"] if item["name"] == source.descriptor)
     _check_values(bundle, {"feature_spec": feature}, "严格模型包")
+    numeric = config.get("numeric_contract") or {}
+    expected_numeric = numeric if numeric.get("columns") else None
+    _check_values(bundle, {"numeric_contract": expected_numeric}, "严格模型包")
     if final is None:
         _check_values(bundle, {"repeat": repeat, "fold": fold}, "严格折包")
     else:
@@ -481,7 +484,7 @@ def inspect_members(source: PredictionSource) -> MemberAvailability:
         _error("首版不支持原生 AutoGluon 预测器目录")
     try:
         if source.strict:
-            expected, split, layout, finals, final_issue, declared, original, target, split_path = _strict_context(source)
+            expected, split, layout, finals, final_issue, original, target, split_path = _strict_context(source)
             final_info = finals[0] if len(finals) == 1 else None
             prefix = f"{source.descriptor}__{source.model}__"
             names = {f"{prefix}r{r:02d}__f{f:02d}.json" for r, f in expected}
@@ -494,7 +497,6 @@ def inspect_members(source: PredictionSource) -> MemberAvailability:
         else:
             expected, listed, group_issue, final_info, dataset, target, original, paths = _ordinary_context(source)
             final_issue = None
-            declared = final_info is not None
 
             def inspect_member(repeat, fold, final=None):
                 if final is None and listed[(repeat, fold)] != 1:
@@ -519,4 +521,34 @@ def inspect_members(source: PredictionSource) -> MemberAvailability:
         except expected_errors as exc:
             final_issue = str(exc)
     return MemberAvailability(source, expected, folds, fold_issues, group_issue, final,
-                              final_issue or (None if final else "无显式发布的最终模型"), declared)
+                              final_issue or (None if final else "无显式发布的最终模型"))
+
+
+def select_prediction_members(
+    config: LoadedPredictionConfig,
+) -> tuple[PredictionSource, str, tuple[SavedMember, ...], str]:
+    """Match the YAML's exact combination, paths, member strategy, and units."""
+    request = config.data["source"]
+    manifest_hash = _sha256_file(config.source_manifest)
+    sources = discover_sources(config.source_manifest)
+    matches = [source for source in sources if (source.descriptor, source.model) ==
+               (request["descriptor"], request["model"])]
+    if len(matches) != 1:
+        _error("source.descriptor 和 source.model 必须唯一匹配源运行中的组合")
+    source = matches[0]
+    output = config.output_root
+    if output == source.task_root or output in source.task_root.parents or source.task_root in output.parents:
+        _error("预测结果目录与源训练任务重合")
+    strategy, members = inspect_members(source).select(
+        request.get("strategy"), request.get("repeat"), request.get("fold"),
+    )
+    declared = config.data["input"].get("units") or {}
+    expected = members[0].inputs.units
+    for column, unit in expected.items():
+        if (column in declared or unit != "dimensionless") and declared.get(column) != unit:
+            _error(f"预测列 {column!r} 必须声明源输入单位 {unit!r}")
+    if unknown := sorted(set(declared) - set(expected)):
+        _error("input.units 声明了并非数值输入的列：" + ", ".join(unknown))
+    if _sha256_file(config.source_manifest) != manifest_hash:
+        _error("源训练清单在检查成员时发生变化")
+    return source, strategy, members, manifest_hash

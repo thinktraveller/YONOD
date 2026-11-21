@@ -5,6 +5,13 @@
 # 手工配置：另存为 config/<task_name>.yaml；yonod.py 校验并执行该配置。
 # 三种测试YAML直接保存在 config/example/{random_split_test,fixed_split_test,external_test}/run.yaml。
 # 从仓库根启动 python yonod.py；首提示输入所选测试的配置路径，无需复制配置。
+# 已保存模型的预测使用独立 schema-2 文档。运行 generate_yaml_config.py 并输入 predict
+# 可获得配套 CSV、字段与单位说明和 config/<预测任务名>.yaml；填写后交给 predict.py。
+# 预测文档声明 purpose: predict、project_name，以及 source.run_manifest、source.descriptor、
+# source.model。source.strategy 可为 fold_mean、single_fold 或 final；仅 single_fold
+# 指定 source.repeat 与 source.fold。只有折模型可用时，缺省为完整折均值。
+# input.csv 指向填写后的 CSV；input.units 将数值列名映射到训练声明的源单位。
+# outputs.root 指向独立的 result/<预测任务名>。路径采用下方同一配置路径解析规则。
 schema_version: "2.0"
 project_name: yonod_schema2_smoke
 stage: all  # features 仅生成编码；train 另需 artifacts.input_manifest；all 先编码后内测。

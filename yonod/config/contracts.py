@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 from math import fsum, isclose
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Mapping, Sequence
 
 
@@ -63,6 +63,8 @@ _OPERATION_TOP_LEVEL_KEYS = frozenset({
     "schema_version", "operation", "input_manifest", "output_dir", "operations", "protected_columns", "metadata",
 })
 _DERIVE_KINDS = frozenset({"select_samples", "select_features", "join_features"})
+_PREDICTION_KEYS = frozenset({"schema_version", "purpose", "project_name", "source", "input", "outputs"})
+PREDICTION_STRATEGIES = ("fold_mean", "single_fold", "final")
 
 
 def _as_mapping(value: Any, field: str) -> Mapping[str, Any]:
@@ -389,6 +391,8 @@ def validate_run_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
     resolved-path views without mutating a caller's parsed YAML mapping.
     """
     mapping = _as_mapping(raw, "运行配置")
+    if mapping.get("purpose") == "predict":
+        raise ConfigContractError("预测配置请交给 predict.py")
     _reject_unknown(mapping, _TOP_LEVEL_KEYS, "运行配置")
     _validate_schema_version(mapping)
     _require_string(mapping.get("project_name"), "project_name")
@@ -419,6 +423,45 @@ def validate_run_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
     _validate_benchmark(mapping.get("benchmark"), stage=stage)
     if "metadata" in mapping and not isinstance(mapping["metadata"], Mapping):
         raise ConfigContractError("metadata 必须是 mapping")
+    return copy.deepcopy(dict(mapping))
+
+
+def validate_prediction_config(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate the separate schema-2 document for saved model prediction."""
+    mapping = _as_mapping(raw, "预测配置")
+    if "purpose" not in mapping and "stage" in mapping:
+        raise ConfigContractError("特征、训练和 benchmark 配置请交给 yonod.py")
+    if mapping.get("purpose") != "predict":
+        raise ConfigContractError("预测配置必须声明 purpose: predict")
+    _reject_unknown(mapping, _PREDICTION_KEYS, "预测配置")
+    _validate_schema_version(mapping)
+    name = _require_string(mapping.get("project_name"), "project_name")
+    if (name != mapping["project_name"] or name.endswith(".") or
+            any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name) or PureWindowsPath(name).is_reserved()):
+        raise ConfigContractError("project_name 必须是有效的 Linux 和 Windows 单级目录名")
+
+    source = _as_mapping(mapping.get("source"), "source")
+    _reject_unknown(source, frozenset({"run_manifest", "descriptor", "model", "strategy", "repeat", "fold"}), "source")
+    for field in ("run_manifest", "descriptor", "model"):
+        _require_string(source.get(field), f"source.{field}")
+    strategy = source.get("strategy")
+    if "strategy" in source and strategy not in PREDICTION_STRATEGIES:
+        raise ConfigContractError("source.strategy 必须为 fold_mean、single_fold 或 final")
+    if strategy == "single_fold":
+        for field in ("repeat", "fold"):
+            _integer_at_least(source.get(field), f"source.{field}", 0)
+    elif "repeat" in source or "fold" in source:
+        raise ConfigContractError("仅 single_fold 可以声明 source.repeat 和 source.fold")
+
+    inputs = _as_mapping(mapping.get("input"), "input")
+    _reject_unknown(inputs, frozenset({"csv", "units"}), "input")
+    _require_string(inputs.get("csv"), "input.csv")
+    for column, unit in _as_mapping(inputs.get("units", {}), "input.units").items():
+        _require_string(column, "input.units 的列名")
+        _require_string(unit, f"input.units.{column}")
+    outputs = _as_mapping(mapping.get("outputs"), "outputs")
+    _reject_unknown(outputs, frozenset({"root"}), "outputs")
+    _require_string(outputs.get("root"), "outputs.root")
     return copy.deepcopy(dict(mapping))
 
 

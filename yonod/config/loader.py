@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Mapping, Sequence
 
@@ -17,7 +18,10 @@ import yaml
 from yaml.events import AliasEvent
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from .contracts import MISSING, ConfigContractError, validate_operation_config, validate_run_config
+from .contracts import (
+    MISSING, ConfigContractError, resolve_config_path, validate_operation_config,
+    validate_prediction_config, validate_run_config,
+)
 
 
 class ConfigLoadError(ConfigContractError):
@@ -32,6 +36,16 @@ class LoadedRunConfig:
     explicit_yaml: Dict[str, Any]
     effective: Dict[str, Any]
     explicit_cli: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LoadedPredictionConfig:
+    path: Path
+    data: dict[str, Any]
+    source_manifest: Path
+    input_csv: Path
+    output_root: Path
+    sha256: str
 
 
 _YAML_SUFFIXES = frozenset({".yaml", ".yml"})
@@ -259,7 +273,10 @@ def load_run_config(
 ) -> LoadedRunConfig:
     """Load, normalise, and statically validate a standard runtime YAML file."""
     source_path = _require_yaml_path(path)
-    explicit_yaml = normalise_model_aliases(load_yaml_mapping(source_path))
+    mapping = load_yaml_mapping(source_path)
+    if mapping.get("purpose") == "predict":
+        raise ConfigLoadError("预测配置请交给 predict.py")
+    explicit_yaml = normalise_model_aliases(mapping)
     # Validate user YAML before defaults can hide a missing required field.
     try:
         validated_yaml = validate_run_config(explicit_yaml)
@@ -284,6 +301,31 @@ def load_run_config(
         effective=validated_effective,
         explicit_cli={} if explicit_cli is MISSING else copy.deepcopy(dict(explicit_cli)),
     )
+
+
+def load_prediction_config(path: Path | str) -> LoadedPredictionConfig:
+    """Read a prediction YAML and validate file references before execution."""
+    owner = _require_yaml_path(path)
+    digest = sha256(owner.read_bytes()).hexdigest()
+    data = validate_prediction_config(load_yaml_mapping(owner))
+    if sha256(owner.read_bytes()).hexdigest() != digest:
+        raise ConfigLoadError("预测配置在读取时发生变化")
+    source = resolve_config_path(owner, data["source"]["run_manifest"])
+    if not source.is_file():
+        raise ConfigLoadError(f"源训练清单不存在：{source}")
+    csv_path = resolve_config_path(owner, data["input"]["csv"])
+    if csv_path.suffix.lower() != ".csv" or not csv_path.is_file():
+        raise ConfigLoadError(f"预测输入 CSV 不存在或文件后缀无效：{csv_path}")
+    root = resolve_config_path(owner, data["outputs"]["root"])
+    repository = Path(__file__).resolve().parents[2]
+    required = repository / "result" / data["project_name"]
+    if root != required or (root.exists() and not root.is_dir()):
+        raise ConfigLoadError(f"outputs.root 必须为独立任务目录：{required}")
+    if root == source.parent or root in source.parents or root in owner.parents:
+        raise ConfigLoadError("预测结果目录与源训练清单或预测 YAML 重合")
+    if root in csv_path.parents and (root / "feature") not in csv_path.parents:
+        raise ConfigLoadError("预测任务内的输入 CSV 必须位于 feature/ 子目录")
+    return LoadedPredictionConfig(owner, data, source, csv_path, root, digest)
 
 
 def load_operation_config(path: Path | str) -> Dict[str, Any]:
