@@ -15,7 +15,7 @@ import yaml
 
 from yonod.descriptors.ohe import OHEFeature
 from yonod.descriptors.registry import normalise_feature_specs
-from yonod.features.numeric_conditions import NumericConditionsTransformer
+from yonod.features.numeric_conditions import NumericConditionsError, NumericConditionsTransformer
 from yonod.pipeline.features import _production_feature_computer
 from yonod.runtime_identity import RuntimeIdentityError, require_runtime_identity, runtime_identity
 
@@ -78,6 +78,42 @@ def _verify_strict_fold_state(layout: Any, metadata_path: Path, metadata: Mappin
         raise
     except (sqlite3.Error, KeyError, TypeError, ValueError) as exc:
         raise PredictionContractError("严格折级任务状态审计无效") from exc
+
+
+def _prediction_row(frame: pd.DataFrame, index: int, identifier: str) -> str:
+    lines = frame.attrs.get("prediction_csv_lines")
+    location = f"CSV 第 {lines[index]} 行" if lines else f"输入第 {index + 1} 行"
+    return f"{location}，sample_id {identifier!r}"
+
+
+def _require_encodable_rows(frame, valid, identifiers) -> None:
+    bad = np.flatnonzero(~np.asarray(valid, dtype=bool))
+    if len(bad):
+        rows = (_prediction_row(frame, index, identifiers[index]) for index in bad[:5])
+        raise PredictionContractError("预测分子输入不可编码：" + "；".join(rows))
+
+
+def _transform_ohe(transformer, frame, identifiers):
+    if transformer.missing_policy == "error":
+        for column in transformer.columns:
+            values = frame[column]
+            bad = np.flatnonzero(values.isna() | values.astype(str).str.strip().eq(""))
+            if len(bad):
+                index = bad[0]
+                raise PredictionContractError(
+                    f"OHE 列 {column!r} 不接受缺失值，{_prediction_row(frame, index, identifiers[index])}"
+                )
+    return transformer.transform(frame, partition="predict")
+
+
+def _transform_numeric(transformer, frame, identifiers):
+    try:
+        return transformer.transform(frame, identifiers, phase="predict")
+    except NumericConditionsError as exc:
+        for index, identifier in enumerate(identifiers):
+            if f"sample_id {identifier!r}" in str(exc):
+                raise PredictionContractError(f"{_prediction_row(frame, index, identifier)}：{exc}") from exc
+        raise
 
 
 def predict_saved_fold(
@@ -166,17 +202,17 @@ def _predict_saved_ordinary(
     lifecycle = bundle.get("feature_lifecycle")
     if lifecycle == "fold_transform":
         directory = _within(root, str(bundle.get("ohe_state_path")), file=False)
-        if bundle.get("hpo") or bundle.get("purpose") == "final_model":
+        if bundle.get("ohe_state_metadata_sha256") or bundle.get("hpo") or bundle.get("purpose") == "final_model":
             metadata_path = _within(root, str(Path(bundle["ohe_state_path"]) / "metadata.json"))
             if _sha256_file(metadata_path) != bundle.get("ohe_state_metadata_sha256"):
                 raise PredictionContractError("OHE 状态元数据哈希不匹配")
         transformer = OHEFeature.load(directory)
-        descriptor = transformer.transform(frame, partition="predict")
+        descriptor = _transform_ohe(transformer, frame, sample_ids)
     elif lifecycle == "static_descriptor":
         if not isinstance(spec_raw, Mapping):
             raise PredictionContractError("模型包缺少静态描述符声明")
         spec = normalise_feature_specs([spec_raw])[0]
-        columns = list(spec_raw.get("columns") or bundle.get("descriptor_source_columns") or [])
+        columns = list(bundle.get("descriptor_source_columns") or spec_raw.get("columns") or [])
         if not columns:
             raise PredictionContractError("模型包缺少描述符源列")
         missing = [column for column in columns if column not in frame.columns]
@@ -187,9 +223,7 @@ def _predict_saved_ordinary(
         source = Path(descriptor_config_path) if descriptor_config_path is not None else config_path
         roles = bundle.get("descriptor_roles") or {"reactant": columns, "product": [], "other": []}
         matrix, valid, _ = _production_feature_computer(spec, frame, columns, roles, config_path=source)
-        if not np.asarray(valid, dtype=bool).all():
-            bad = [sample_ids[index] for index, flag in enumerate(valid) if not flag]
-            raise PredictionContractError("预测分子输入不可编码，sample_id：" + ", ".join(bad[:5]))
+        _require_encodable_rows(frame, valid, sample_ids)
         descriptor = np.asarray(matrix, dtype=float)
     else:
         raise PredictionContractError(f"不支持的特征生命周期：{lifecycle!r}")
@@ -215,7 +249,7 @@ def _predict_saved_ordinary(
         numeric = NumericConditionsTransformer.from_state_dict(state)
         if numeric.contract != contract:
             raise PredictionContractError("模型包与数值状态契约不一致")
-        descriptor = np.hstack([descriptor, numeric.transform(frame, sample_ids, phase="predict")])
+        descriptor = np.hstack([descriptor, _transform_numeric(numeric, frame, sample_ids)])
     if descriptor.shape[1] != bundle.get("feature_dim") or not np.isfinite(descriptor).all():
         raise PredictionContractError("模型实际输入维度或有限性与模型包不一致")
     model_path = _within(root, str(bundle.get("model_path")))
@@ -324,7 +358,7 @@ def predict_saved_strict_fold(
         if _sha256_file(metadata_path) != bundle.get("ohe_state_metadata_sha256"):
             raise PredictionContractError("严格 OHE 状态元数据哈希不匹配")
         transformer = OHEFeature.load(state_dir)
-        descriptor_matrix = transformer.transform(frame, partition="predict")
+        descriptor_matrix = _transform_ohe(transformer, frame, sample_ids)
     else:
         if not columns or any(column not in frame.columns for column in columns):
             raise PredictionContractError("预测数据缺少严格描述符源列")
@@ -345,8 +379,7 @@ def predict_saved_strict_fold(
             spec, frame, columns, smiles_roles,
             config_path=Path(descriptor_config_path) if descriptor_config_path is not None else bundle_path,
         )
-        if not np.asarray(valid, dtype=bool).all():
-            raise PredictionContractError("预测分子输入存在不可编码行")
+        _require_encodable_rows(frame, valid, sample_ids)
         descriptor_matrix = np.asarray(matrix, dtype=float)
     if descriptor_matrix.shape != (len(frame), bundle.get("descriptor_dim")):
         raise PredictionContractError("严格描述符维度与模型包不一致")
@@ -367,7 +400,7 @@ def predict_saved_strict_fold(
         if numeric.contract != contract:
             raise PredictionContractError("严格数值状态契约不匹配")
         descriptor_matrix = np.hstack([
-            descriptor_matrix, numeric.transform(frame, sample_ids, phase="predict")
+            descriptor_matrix, _transform_numeric(numeric, frame, sample_ids)
         ])
     if descriptor_matrix.shape[1] != bundle.get("feature_dim") or not np.isfinite(descriptor_matrix).all():
         raise PredictionContractError("严格模型实际输入维度或有限性无效")
