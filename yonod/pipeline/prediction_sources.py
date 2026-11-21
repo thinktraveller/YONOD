@@ -215,6 +215,10 @@ def _ordinary_context(source: PredictionSource):
     if dataset["column_roles"]["label"] != manifest["label_column"]:
         _error("源配置目标列与普通运行清单不一致")
     cv = manifest["evaluation"]
+    configured_cv = config.get("evaluation") or {}
+    for field in ("protocol", "n_repeats", "n_splits"):
+        if field in configured_cv and cv.get(field) != configured_cv[field]:
+            _error(f"普通运行清单的 evaluation.{field} 与已校验的训练配置不一致")
     repeats = _positive_count(cv.get("n_repeats"), "evaluation.n_repeats")
     splits = _positive_count(cv.get("n_splits"), "evaluation.n_splits")
     expected = tuple((r, f) for r in range(1, repeats + 1) for f in range(1, splits + 1))
