@@ -460,6 +460,7 @@ python -u .\yonod.py
 4. Check two successful RF fold records.
 
     - The HTML report is `result/example/fixed_split_test/report/benchmark_report.html`; the copied manifest and predictions are in that task's `docs/manifests/` and `docs/predictions/`.
+    - You can share the HTML on its own because it embeds the figures. Keep `report/` and `pictures/` together for Markdown, and include the records in `docs/` for prediction audits.
 
 5. For your data, prepare stable IDs and group keys before assigning folds.
 
@@ -1013,7 +1014,7 @@ python yonod.py --config example.yaml
 | `columns` | Ordered input columns. For ordinary molecular encodings, an empty/omitted list selects all declared `reactants`, `products` and `others`; explicit lists may select a subset. OHE requires a nonempty, unique list. The target must never be an input. Benchmark configurations require explicit molecular-role columns. |
 | `mode` | The provider's supported combination rule, as listed below. Multiple descriptor entries remain separate candidates. |
 | `params` | Only the descriptor-specific keys listed below are exposed by the ordinary registry. Omit it or use `{}` for descriptors without exposed parameters. |
-| `extra_reactants` | In the ordinary DRFP route, add declared structure columns to the reaction's reactant side; default empty. DRFP otherwise uses `dataset.column_roles.reactants/products`, rather than taking its reaction membership from `columns`. Both benchmark adapters reject nonempty `extra_reactants`. Other ordinary descriptors do not consume it. |
+| `extra_reactants` | Ordinary DRFP adds selected columns from `dataset.column_roles.others` to the reactants. The default is empty. The `reactants` and `products` roles and these additional columns define reaction membership. Both sides need inputs. Both benchmark adapters reject nonempty `extra_reactants`. |
 
 - The dimensions below describe the structure/categorical block, before numerical conditions are appended.
 - For `concat`, a fixed per-column dimension is multiplied by the number of selected columns.
@@ -1051,6 +1052,7 @@ python yonod.py --config example.yaml
 
 - The following settings exist in Python implementations but are **not exposed as ordinary YAML `params`**: Morgan/MAF `radius` and `n_bits`; RDKit2D `descriptor_names`; FISD `model_dir`, `device`, `batch_size`; MolMetaLM `weight_path`, `device`, `batch_size`, `max_length`; OHE `missing_token`.
 - DRFP's Python `n_bits` is itself restricted to 2,048.
+- DRFP preserves dative bonds (`->`, `<-`) and applies a stable BLAKE2b hash to the symmetric difference of molecular fragments. An unparseable component invalidates the entire reaction. Older encodings could omit catalysts and products and depended on Python's process hash seed. Use `stage: all` in a fresh task directory to rebuild DRFP features and retrain models. The runtime rejects earlier DRFP features and models without the `reaction-components-blake2b-v2` encoding policy.
 - Adding these keys to the ordinary YAML does not activate them.
 - Extending support requires validation, constructor routing and identity handling in code.
 

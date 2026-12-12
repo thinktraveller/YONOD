@@ -9,50 +9,23 @@ Reference:
     reaction fingerprint DRFP. Digital Discovery, 1(2), 91-97.
 
 Input format:
-    Reaction SMARTS: "reactant1.reactant2>>product"
+    Reaction SMILES: "reactant1.reactant2>>product" or "reactant>agents>product"
     Example: "CCO.CC(=O)O>>CCOC(C)=O"
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
+from hashlib import blake2b
+import re
 from typing import List, Tuple
 import pandas as pd
 import numpy as np
 
 from .base import BaseDescriptor
 
-# 延迟导入 drfp（可能未安装）
-_DRFP_AVAILABLE = False
-_DrfpEncoder = None
-
-
-def _ensure_drfp():
-    """Lazily import drfp to avoid import errors if not installed."""
-    global _DRFP_AVAILABLE, _DrfpEncoder
-    if _DrfpEncoder is not None:
-        return True
-    try:
-        from drfp import DrfpEncoder
-        import drfp.fingerprint as _fp_module
-
-        # Monkey patch: 修复 drfp 0.3.x 在 Windows 上的 int32 溢出问题
-        # 原始代码使用 np.int32，但 hash 值可能超过 int32 范围
-        _original_hash = _fp_module.DrfpEncoder.hash
-
-        @staticmethod
-        def _patched_hash(shingled_smiles):
-            import numpy as np
-            hash_values = [hash(s) for s in shingled_smiles]
-            # 使用 int64 避免溢出
-            return np.array(hash_values, dtype=np.int64)
-
-        _fp_module.DrfpEncoder.hash = _patched_hash
-
-        _DrfpEncoder = DrfpEncoder
-        _DRFP_AVAILABLE = True
-        return True
-    except ImportError:
-        return False
+# A coordinate bond (->) is part of a molecule, not a reaction separator.
+_REACTION_SEPARATOR = re.compile(r"(?<!-)>")
 
 
 class DRFPDescriptor(BaseDescriptor):
@@ -61,13 +34,9 @@ class DRFPDescriptor(BaseDescriptor):
     Computes reaction fingerprints that capture structural changes
     between reactants and products.
 
-    Input format:
-        Each SMILES in smiles_list should be a reaction SMARTS:
-        "reactant1.reactant2>>product"
-
     Attributes:
         name: "drfp"
-        output_dim: 2048 (default) or custom n_bits
+        output_dim: 2048
     """
 
     name = "drfp"
@@ -82,29 +51,14 @@ class DRFPDescriptor(BaseDescriptor):
         if n_bits != 2048:
             raise ValueError("drfp 0.3.x 仅支持 2048 维指纹")
         self.output_dim = n_bits
-        self._encoder = None
-
-    def _get_encoder(self):
-        """Get or create the DRFP encoder."""
-        if self._encoder is not None:
-            return self._encoder
-
-        if not _ensure_drfp():
-            raise ImportError(
-                "drfp 库未安装。请运行: pip install drfp -i https://pypi.tuna.tsinghua.edu.cn/simple"
-            )
-
-        # drfp 0.3.x 使用无参数初始化
-        self._encoder = _DrfpEncoder()
-        return self._encoder
 
     def featurize(
         self, smiles_list: List[str]
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Compute DRFP for a batch of reaction SMARTS.
+        """Compute DRFP for a batch of reaction SMILES.
 
         Args:
-            smiles_list: List of reaction SMARTS strings.
+            smiles_list: List of reaction SMILES strings.
                 Format: "reactant1.reactant2>>product"
 
         Returns:
@@ -114,31 +68,59 @@ class DRFPDescriptor(BaseDescriptor):
         n = len(smiles_list)
         features, mask = self._empty_outputs(n, dtype=np.float32)
 
-        encoder = self._get_encoder()
+        from rdkit import Chem, rdBase
 
-        for i, rxn_smarts in enumerate(smiles_list):
-            if not rxn_smarts or not rxn_smarts.strip():
-                continue
+        # drfp 0.3.6 disables RDKit logging at import. Restore the caller's state.
+        try:
+            with rdBase.BlockLogs():
+                from drfp import DrfpEncoder
+        except ImportError as exc:
+            raise ImportError("无法导入 DRFP，请检查 requirements.txt 中的 drfp 依赖") from exc
 
-            # 验证反应 SMARTS 格式
-            if ">>" not in rxn_smarts:
-                continue
-
+        @lru_cache(maxsize=256)
+        def molecule_shingles(smiles):
+            # RDKit accepts a trailing name after whitespace and even empty
+            # molecules. Neither is a valid component of a reaction here.
+            if not smiles or "\x00" in smiles or any(c.isspace() for c in smiles):
+                return None
             try:
-                # DRFP encoder.encode() 返回 list of numpy arrays
-                fp_list = encoder.encode([rxn_smarts])
+                mol = Chem.MolFromSmiles(smiles)
+            except (ValueError, RuntimeError, OverflowError):
+                return None
+            if mol is None or not mol.GetNumAtoms():
+                return None
+            return DrfpEncoder.shingling_from_mol(mol)
 
-                if fp_list is not None and len(fp_list) > 0:
-                    # 取第一个元素（对应输入的第一个反应）
-                    arr = np.array(fp_list[0], dtype=np.float32)
+        def side_shingles(side):
+            shingles = set()
+            for component in side.split("."):
+                values = molecule_shingles(component)
+                if values is None:
+                    return None
+                shingles.update(values)
+            return shingles
 
-                    # 确保维度匹配
-                    if len(arr) == self.output_dim:
-                        features[i] = arr
-                        mask[i] = True
-
-            except Exception:
+        for i, reaction in enumerate(smiles_list):
+            if not isinstance(reaction, str):
                 continue
+            parts = _REACTION_SEPARATOR.split(reaction.strip())
+            if len(parts) != 3 or not parts[0] or not parts[2]:
+                continue
+            left, agents, right = parts
+            reactants = side_shingles(left + "." + agents if agents else left)
+            products = side_shingles(right)
+            if reactants is None or products is None:
+                continue
+
+            # DRFP hashes the *difference* with 32-bit BLAKE2b. Store its
+            # unsigned values in int64 to avoid signed int32 overflow on Windows.
+            difference = reactants ^ products
+            hashes = np.fromiter(
+                (int.from_bytes(blake2b(s, digest_size=4).digest(), "big") for s in difference),
+                dtype=np.int64, count=len(difference),
+            )
+            features[i], _ = DrfpEncoder.fold(hashes, length=self.output_dim)
+            mask[i] = True
 
         return features, mask
 

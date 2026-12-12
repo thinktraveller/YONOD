@@ -116,7 +116,11 @@ def runtime_identity(
             raise RuntimeIdentityError(f"未知描述符运行时身份：{descriptor}")
         names.update(_DESCRIPTOR_PACKAGES[descriptor])
         record: dict[str, Any] = {}
-        if descriptor == "molmetalm":
+        if descriptor == "drfp":
+            # Earlier vectors split dative bonds and used process-randomized
+            # hashes. Package versions alone cannot distinguish those vectors.
+            record["encoding_policy"] = "reaction-components-blake2b-v2"
+        elif descriptor == "molmetalm":
             from yonod.descriptors.molmetalm_assets import INPUT_PREPROCESSING_POLICY, validated_asset_identity
             if not isinstance(INPUT_PREPROCESSING_POLICY, str) or not INPUT_PREPROCESSING_POLICY:
                 raise RuntimeIdentityError("MolMetaLM 缺少明确的输入预处理策略身份")

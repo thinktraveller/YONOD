@@ -136,15 +136,15 @@ def _resolve_static_inputs(
     if spec.descriptor == "drfp" or spec.mode == "reaction":
         reactants = list(roles.get("reactants", []) or [])
         products = list(roles.get("products", []) or [])
-        if not reactants and not products:
-            raise FeatureServiceError("drfp/reaction 特征需要至少一个 reactants 或 products 列")
         extras: list[str] = []
         for declared in spec.extra_reactants:
-            resolved = _expand_column(declared, all_columns)
+            resolved = _expand_column(declared, roles.get("others") or [])
             if not resolved:
-                raise FeatureServiceError(f"{spec.id}.extra_reactants 指向不存在的列：{declared}")
+                raise FeatureServiceError(f"{spec.id}.extra_reactants 必须来自 others 列：{declared}")
             extras.extend(resolved)
         reactants = list(dict.fromkeys([*reactants, *extras]))
+        if not reactants or not products:
+            raise FeatureServiceError("drfp/reaction 特征需要反应物和产物两侧均有输入列")
         columns = list(dict.fromkeys([*reactants, *products]))
         return columns, {
             "reactant": reactants,
