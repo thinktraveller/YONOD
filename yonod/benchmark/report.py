@@ -23,7 +23,7 @@ from .metrics import (
     write_dimension_time_summaries,
 )
 from .layout import BenchmarkOutputLayout, resolve_benchmark_output_layout
-from yonod.universal.report import _configure_chinese_matplotlib, _markdown_hpo, _section_hpo
+from yonod.universal.report import _b64_png, _configure_chinese_matplotlib, _markdown_hpo, _section_hpo
 from yonod.universal.report_text import (
     chart_time_unit, evaluation_rows, format_duration, metric_explanation_html,
     metric_explanation_markdown, population_sd_note,
@@ -934,16 +934,18 @@ def generate_benchmark_report(run_dir: Path | str) -> BenchmarkReportResult:
 """
     def section(title: str, body: str) -> str:
         return "<section><h2>{0}</h2>{1}</section>".format(html.escape(title), body)
-    figures_html = "".join(
-        "<figure><img src='{0}/{1}' alt='{1}'/><figcaption>{1}</figcaption></figure>".format(
-            layout.picture_relative_to_report, html.escape(path.name),
+    def figure_html(path: Path, caption: str, note: str = "") -> str:
+        # The HTML can be shared alone. Markdown still references the PNG files.
+        image = _b64_png(path)
+        if not image:
+            raise BenchmarkReportError(f"无法嵌入 benchmark 图表：{path.name}")
+        return "<figure><img src='data:image/png;base64,{0}' alt='{1}'/><figcaption>{1}{2}</figcaption></figure>".format(
+            image, html.escape(caption), html.escape(note),
         )
-        for path in stability_figures
-    )
+    figures_html = "".join(figure_html(path, path.name) for path in stability_figures)
+
     def time_figure_html(path: Path, caption: str) -> str:
-        return "<figure><img src='{0}/{1}' alt='{2}'/><figcaption>{2}（训练与预测堆叠）。</figcaption></figure>".format(
-            layout.picture_relative_to_report, html.escape(path.name), html.escape(caption),
-        )
+        return figure_html(path, caption, "（训练与预测堆叠）。")
     time_note_html = (
         "<p>累计建模耗时是该组合全部有效外部交叉验证折中的训练和预测耗时之和。"
         "表格按每项耗时选用单位。描述符特征化与 CLI 端到端墙钟时间不计入柱状图。"

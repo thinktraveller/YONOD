@@ -463,6 +463,7 @@ python -u .\yonod.py
 4. 核对 RF 两折成功记录。
 
    - 报告是 `result/example/fixed_split_test/report/benchmark_report.html`；实际采用的清单和预测在该任务的 `docs/manifests/`、`docs/predictions/`。
+   - HTML 内嵌图表，可单独分享。分发 Markdown 时请保留 `report/` 与 `pictures/` 的相对位置。复核逐条结果时还需要 `docs/` 下的记录。
 
 5. 用自己的数据时，先准备稳定编号和分组键，再分配折成员。
 
@@ -1006,7 +1007,7 @@ python yonod.py --config example.yaml
 | `columns` | 有顺序的输入列。普通分子编码为空或省略时使用所有已声明的 `reactants`、`products`、`others`；也可显式选择子集。OHE 必须提供非空、无重复的列名。目标列不得作为输入。benchmark 必须显式指定属于分子角色的列。 |
 | `mode` | 使用下表中该描述符支持的组合方式；多个描述符条目仍是独立候选。 |
 | `params` | 普通注册表只开放下表逐项列出的参数；没有开放参数的描述符省略该节或写 `{}`。 |
-| `extra_reactants` | 普通 DRFP 流程将这些已声明的结构列追加到反应物一侧，默认为空。DRFP 本身按 `dataset.column_roles.reactants/products` 确定反应成员，不依靠 `columns` 指定反应角色。两种 benchmark 适配器均拒绝非空 `extra_reactants`，其他普通描述符不使用它。 |
+| `extra_reactants` | 普通 DRFP 流程可将 `dataset.column_roles.others` 中选定的列追加到反应物一侧，默认为空。反应成员由 `reactants`、`products` 和这些额外列确定。反应物和产物两侧均需有输入。两种 benchmark 适配器均拒绝非空 `extra_reactants`。 |
 
 以下维数只指结构或类别编码块，不包括之后追加的数值条件。`concat` 的固定单列维数乘以所选列数；OHE 的维数由每个训练折单独学到的类别数决定。
 
@@ -1042,6 +1043,7 @@ python yonod.py --config example.yaml
 
 - 下列设置存在于 Python 实现，但**尚未开放为普通 YAML 的 `params`**：Morgan/MAF 的 `radius`、`n_bits`；RDKit2D 的 `descriptor_names`；FISD 的 `model_dir`、`device`、`batch_size`；MolMetaLM 的 `weight_path`、`device`、`batch_size`、`max_length`；OHE 的 `missing_token`。
 - DRFP 的 Python 参数 `n_bits` 本身也只允许2,048。
+- DRFP 保留配位键 `->` 和 `<-`，用 BLAKE2b 对两侧分子片段的对称差进行稳定散列。任一非空组分无法解析时，整条反应标记为无效。旧版可能漏掉催化剂和产物，且指纹会受 Python 进程的哈希种子影响。请在新的任务目录中用 `stage: all` 重新计算 DRFP 特征并训练模型。程序会拒绝复用缺少 `reaction-components-blake2b-v2` 标识的旧 DRFP 特征和模型。
 - 将这些键写进普通 YAML 不会启用它们；新增支持还需修改校验、构造器路由与特征身份处理。
 
 #### 三种流程的描述符支持有所不同

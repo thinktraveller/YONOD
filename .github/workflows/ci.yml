@@ -384,6 +384,143 @@ jobs:
           backup/ci-dependency-assets/
         retention-days: 7
         if-no-files-found: warn
+  drfp:
+    name: DRFP reaction encoding (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, windows-2022]
+    env:
+      YONOD_DRFP_PROGRAM: |
+        import hashlib
+        import os
+        import subprocess
+        import sys
+        import numpy as np
+        import pandas as pd
+        from rdkit import Chem, rdBase
+        from yonod.descriptors.drfp_desc import DRFPDescriptor
+        from yonod.descriptors.registry import normalise_feature_specs
+        from yonod.pipeline.features import (
+            FeatureServiceError, _feature_identity, _production_feature_computer, _resolve_static_inputs,
+        )
+        from yonod.runtime_identity import RuntimeIdentityError, require_runtime_identity, runtime_identity
+
+        assert os.environ["CONDA_DEFAULT_ENV"] == "yonod"
+        assert rdBase.rdkitVersion == "2023.09.5"
+        with rdBase.BlockLogs():
+            from drfp import DrfpEncoder
+        original_hash = DrfpEncoder.hash
+        descriptor = DRFPDescriptor()
+        rows = [
+            "CCO.N>>CCN", "CCO>N>CCN", "CCO>>CCO",
+            "C.N->[Pd]<-N>>CO", "C>N->[Pd]<-N>CO", "CO>>C.N->[Pd]<-N",
+            "C.N->[Pd]<-N>>CN", "C.N->[Pd]<-N.N->[Pt]>>CO",
+        ]
+        invalid = [None, "", ">>C", "C>>", "C..O>>N", "C>>N.", "C>N>O>F",
+                   "C.invalid>>N", "C>>N.invalid", "C>invalid>N", "C>>N text", "C.1.5>>N", "C>>N\x00junk"]
+        features, mask = descriptor.featurize(rows + invalid)
+        assert mask.tolist() == [True] * len(rows) + [False] * len(invalid)
+        assert not features[~mask].any() and not features[2].any()
+        assert features.dtype == np.float32 and features.shape[1] == 2048
+        assert DrfpEncoder.hash is original_hash
+        assert np.array_equal(features[0], features[1])
+        assert np.array_equal(features[3], features[4]) and np.array_equal(features[3], features[5])
+        assert not np.array_equal(features[3], features[6])
+        assert not np.array_equal(features[3], features[7])
+
+        # Reference DRFP semantics without the upstream signed int32 overflow.
+        def shingles(smiles):
+            return set(DrfpEncoder.shingling_from_mol(Chem.MolFromSmiles(smiles)))
+
+        difference = (shingles("CCO") | shingles("N")) ^ shingles("CCN")
+        expected = {int(hashlib.blake2b(s, digest_size=4).hexdigest(), 16) % 2048 for s in difference}
+        assert set(np.flatnonzero(features[0])) == expected
+        code = """
+        import hashlib
+        from rdkit import rdBase
+        from yonod.descriptors.drfp_desc import DRFPDescriptor
+        logs = rdBase.LogStatus()
+        print(hashlib.sha256(DRFPDescriptor().featurize(["CCO.N>>CCN"])[0]).hexdigest())
+        assert rdBase.LogStatus() == logs
+        """
+        for seed in ("1", "42"):
+            output = subprocess.check_output([sys.executable, "-c", code], env=dict(os.environ, PYTHONHASHSEED=seed))
+            assert output.decode().strip() == hashlib.sha256(features[0]).hexdigest()
+
+        data = pd.read_csv("dataset/ORD/ahneman_yield_structure_v1_normalized_dataset.csv").dropna(subset=["reagent-2"])
+        roles = {"reactants": ["reactant-1", "reactant-2"], "products": ["product"],
+                 "others": ["reagent-1", "reagent-2", "catalyst-1"]}
+        spec = normalise_feature_specs([{"descriptor": "drfp", "extra_reactants": ["reagent", "catalyst-1"]}])[0]
+        columns, resolved = _resolve_static_inputs(spec, roles)
+        assert resolved["reactant"] == roles["reactants"] + roles["others"]
+        assert resolved["product"] == roles["products"]
+        for bad in (dict(roles, products=[]), dict(roles, others=["reagent-1"])):
+            try:
+                _resolve_static_inputs(spec, bad)
+            except FeatureServiceError:
+                pass
+            else:
+                raise AssertionError("Incomplete DRFP role mapping accepted")
+        matrix, valid, _ = _production_feature_computer(spec, data, columns, resolved)
+        assert valid.all() and len(matrix) == 4132
+        assert len({np.packbits(row.astype(np.uint8)).tobytes() for row in matrix}) == 4132
+
+        current = runtime_identity(descriptors=["drfp"])
+        assert current["descriptors"]["drfp"]["encoding_policy"] == "reaction-components-blake2b-v2"
+        legacy = dict(current, descriptors={"drfp": {}})
+        def feature_key(runtime):
+            return _feature_identity(spec, columns=columns, smiles_roles=resolved, runtime=runtime)
+        assert feature_key(legacy) != feature_key(current)
+        try:
+            require_runtime_identity(legacy, current)
+        except RuntimeIdentityError:
+            pass
+        else:
+            raise AssertionError("Legacy DRFP features must not be reused")
+        print("DRFP OK: valid components, 4132 distinct reactions, stable hashes and legacy cache rejection")
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb
+      with:
+        miniforge-version: latest
+        activate-environment: yonod
+        python-version: '3.9'
+        channels: conda-forge
+        channel-priority: strict
+        conda-remove-defaults: true
+        auto-activate: false
+    # Install the selected RDKit provider after drfp's legacy rdkit-pypi dependency.
+    - name: Verify DRFP (Bash)
+      if: runner.os != 'Windows'
+      shell: bash -el {0}
+      run: |
+        source "$(conda info --base)/etc/profile.d/conda.sh"
+        conda activate yonod
+        [ "$CONDA_DEFAULT_ENV" = "yonod" ]
+        python -m pip install numpy==1.26.4 pandas==2.0.3 pyyaml==6.0.1 drfp==0.3.6
+        python -m pip install rdkit==2023.9.5
+        python -c "import os; from pathlib import Path; p=Path('_verify/ci_drfp.py'); p.parent.mkdir(exist_ok=True); p.write_text(os.environ['YONOD_DRFP_PROGRAM'], encoding='utf-8')"
+        python -m _verify.ci_drfp
+    - name: Verify DRFP (PowerShell)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        (& conda "shell.powershell" "hook") | Out-String | Invoke-Expression
+        conda activate yonod
+        if ($env:CONDA_DEFAULT_ENV -ne "yonod") { throw "Conda yonod activation failed" }
+        python -m pip install numpy==1.26.4 pandas==2.0.3 pyyaml==6.0.1 drfp==0.3.6
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -m pip install rdkit==2023.9.5
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -c "import os; from pathlib import Path; p=Path('_verify/ci_drfp.py'); p.parent.mkdir(exist_ok=True); p.write_text(os.environ['YONOD_DRFP_PROGRAM'], encoding='utf-8')"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -m _verify.ci_drfp
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   smoke-linux:
     name: Linux saved-output acceptance
     needs: static

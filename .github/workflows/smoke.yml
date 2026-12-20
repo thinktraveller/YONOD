@@ -1750,6 +1750,7 @@ jobs:
       env:
         YONOD_CI_PROGRAM: |
           """Sequential real runs and saved-output acceptance on the current OS."""
+          import base64
           import hashlib
           import json
           import math
@@ -1847,6 +1848,13 @@ jobs:
                       check("<html" in text.lower() and "</html>" in text.lower(), "complete HTML")
                       parser = Tables(); parser.feed(text)
                       tables, images = parser.tables, parser.images
+                      if stem == "benchmark_report":
+                          pngs = [p.read_bytes() for p in (output / "pictures").glob("*.png")]
+                          prefix = "data:image/png;base64,"
+                          check(len(images) == len(pngs) == 5, "five fixed-split figures")
+                          check(all(src.startswith(prefix) for src in images), "standalone fixed-split HTML")
+                          check(sorted(base64.b64decode(src[len(prefix):], validate=True) for src in images)
+                                == sorted(pngs), "embedded figures match saved PNGs")
                   else:
                       tables = markdown_tables(text)
                       images = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", text)
@@ -2031,6 +2039,7 @@ jobs:
       env:
         YONOD_CI_PROGRAM: |
           """Sequential real runs and saved-output acceptance on the current OS."""
+          import base64
           import hashlib
           import json
           import math
@@ -2128,6 +2137,13 @@ jobs:
                       check("<html" in text.lower() and "</html>" in text.lower(), "complete HTML")
                       parser = Tables(); parser.feed(text)
                       tables, images = parser.tables, parser.images
+                      if stem == "benchmark_report":
+                          pngs = [p.read_bytes() for p in (output / "pictures").glob("*.png")]
+                          prefix = "data:image/png;base64,"
+                          check(len(images) == len(pngs) == 5, "five fixed-split figures")
+                          check(all(src.startswith(prefix) for src in images), "standalone fixed-split HTML")
+                          check(sorted(base64.b64decode(src[len(prefix):], validate=True) for src in images)
+                                == sorted(pngs), "embedded figures match saved PNGs")
                   else:
                       tables = markdown_tables(text)
                       images = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", text)
