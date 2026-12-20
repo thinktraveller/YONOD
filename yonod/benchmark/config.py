@@ -15,7 +15,7 @@ import platform
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
@@ -27,8 +27,10 @@ from ..config.contracts import ConfigContractError, resolve_config_path
 from ..config.loader import ConfigLoadError, load_run_config
 from ..model_factory import ModelConfigurationError, resolve_model_config
 from ..features.numeric_conditions import NumericConditionsError, normalise_numeric_contract, parse_numeric_frame
+from .. import smiles
 from ..smiles import resolve_policy
 from .layout import resolve_benchmark_output_layout
+from .molecular_inputs import read_table, write_config_snapshot
 
 
 class BenchmarkConfigError(ValueError):
@@ -562,13 +564,28 @@ class BenchmarkConfig:
         return configs, legacy_kwargs
 
     def validate_dataset(self) -> pd.DataFrame:
-        """Read and validate the data contract before any training begins."""
+        """The split builder uses original grouping inputs, never model text."""
+        return self.read_dataset()[0]
+
+    def read_dataset(self) -> tuple[pd.DataFrame, smiles.SmilesBatch | None]:
+        """Validate one snapshot and retain independent split and feature views."""
         if not self.dataset_path.is_file():
             raise FileNotFoundError(f"数据集不存在：{self.dataset_path}")
-        frame = pd.read_csv(self.dataset_path)
         numeric_contract = self.raw.get("numeric_contract", {"columns": []})
-        required = [self.sample_id_col, self.label_col, *self.smiles_cols,
-                    *[entry["source"] for entry in numeric_contract["columns"]]]
+        numeric_cols = [entry["source"] for entry in numeric_contract["columns"]]
+        source = None
+        if self.task_state.get("legacy_paper_exact"):
+            # The read-only paper reproduction uses the historical pandas view.
+            frame = pd.read_csv(self.dataset_path)
+        else:
+            text_columns = [self.sample_id_col, *numeric_cols]
+            if self.grouping["strategy"] == "precomputed_column":
+                text_columns.append(self.grouping["group_column"])
+            source, frame = read_table(
+                self.dataset_path, self.raw["smiles_policy"], text_columns=text_columns,
+            )
+        required = [self.sample_id_col, self.label_col, *self.smiles_cols, *numeric_cols]
+        required.extend(col for spec in self.feature_sets for col in spec["component_cols"] if col not in required)
         missing = [column for column in required if column not in frame.columns]
         if missing:
             raise BenchmarkConfigError(f"数据集缺少列：{', '.join(missing)}")
@@ -584,22 +601,25 @@ class BenchmarkConfig:
         if labels.isna().any():
             bad_count = int(labels.isna().sum())
             raise BenchmarkConfigError(f"标签列 {self.label_col!r} 含 {bad_count} 个不可解析或空值")
-        if numeric_contract["columns"]:
-            source_columns = [entry["source"] for entry in numeric_contract["columns"]]
-            raw_numeric = pd.read_csv(
-                self.dataset_path, usecols=[self.sample_id_col, *source_columns], keep_default_na=False
-            )
-            if len(raw_numeric) != len(frame) or raw_numeric[self.sample_id_col].astype(str).tolist() != sample_ids.astype(str).tolist():
-                raise BenchmarkConfigError("数值原始列与 strict sample_id/行序不一致")
+        if numeric_cols:
             try:
-                parse_numeric_frame(raw_numeric, sample_ids.astype(str).tolist(), numeric_contract, phase="strict_preflight")
+                parse_numeric_frame(frame, sample_ids.astype(str).tolist(), numeric_contract, phase="strict_preflight")
             except NumericConditionsError as exc:
                 raise BenchmarkConfigError(str(exc)) from exc
-            for column in source_columns:
-                frame[column] = raw_numeric[column].tolist()
-        return frame
+        if source is None:
+            return frame, None
+        batch = smiles.prepare_smiles(
+            source, frame.copy(), id_col=self.sample_id_col, roles=self.raw["dataset_roles"],
+            policy=self.raw["smiles_policy"], audit_dir=None,
+            mapping=smiles.load_mapping(self.raw["dataset"], self.source_path),
+        )
+        if _sha256_file(self.dataset_path) != source.sha256:
+            raise BenchmarkConfigError(f"严格 benchmark 读取过程中数据表已改变：{self.dataset_path}")
+        return frame, batch
 
-    def normalized_for_hash(self, dataset_sha256: str) -> Dict[str, Any]:
+    def normalized_for_hash(
+        self, dataset_sha256: str, *, smiles_preprocessing: Mapping[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         """Return every result-affecting setting in a deterministic structure."""
         normalized = {
             "dataset_path": str(self.dataset_path),
@@ -625,6 +645,15 @@ class BenchmarkConfig:
                 if self.split_manifest_path is not None else None
             ),
         }
+        if "smiles_policy" in self.raw:
+            if smiles_preprocessing is None:
+                _, batch = self.read_dataset()
+                smiles_preprocessing = batch.record
+            normalized.update({
+                "smiles_preprocessing": dict(smiles_preprocessing),
+                "dataset_roles": self.raw["dataset_roles"],
+                "diagnostics": self.raw["outputs"]["diagnostics"],
+            })
         if self.raw.get("hpo", {}).get("enabled"):
             normalized["hpo"] = self.raw["hpo"]
         for optional_field in ("population_id", "dataset_id", "paper_exact", "evaluation_protocol"):
@@ -643,13 +672,19 @@ class BenchmarkContract:
     run_id: str
     run_dir: Path
     manifest: Dict[str, Any]
+    split_frame: pd.DataFrame | None = field(default=None, repr=False, compare=False)
+    smiles_batch: smiles.SmilesBatch | None = field(default=None, repr=False, compare=False)
 
 
 def create_benchmark_contract(config: BenchmarkConfig) -> BenchmarkContract:
     """Validate data and build a deterministic run identity without writing files."""
-    config.validate_dataset()
     dataset_sha256 = _sha256_file(config.dataset_path)
-    normalized = config.normalized_for_hash(dataset_sha256)
+    split_frame, batch = config.read_dataset()
+    if dataset_sha256 != _sha256_file(config.dataset_path):
+        raise BenchmarkConfigError("严格 benchmark 数据文件在创建契约时发生变化")
+    normalized = config.normalized_for_hash(
+        dataset_sha256, smiles_preprocessing=batch.record if batch is not None else None,
+    )
     config_hash = hashlib.sha256(_canonical_json(normalized).encode("utf-8")).hexdigest()
     run_id = f"{_slug(config.dataset_path.stem)}-{config_hash[:12]}"
     project_root = config.source_path.parent
@@ -658,7 +693,7 @@ def create_benchmark_contract(config: BenchmarkConfig) -> BenchmarkContract:
             project_root = parent
             break
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3 if batch is not None else 2,
         "run_id": run_id,
         "config_hash": config_hash,
         "dataset_sha256": dataset_sha256,
@@ -676,6 +711,13 @@ def create_benchmark_contract(config: BenchmarkConfig) -> BenchmarkContract:
             "report": "report",
         },
     }
+    if batch is not None:
+        snapshot = resolve_benchmark_output_layout(config.outputs_root).manifests / "source_config.yaml"
+        manifest.update({
+            "source_config_sha256": config.raw["source_config_sha256"],
+            "source_config_snapshot": snapshot.relative_to(config.outputs_root).as_posix(),
+            "smiles_preprocessing": batch.record,
+        })
     if config.split_manifest_path is not None:
         manifest["external_split_manifest"] = {
             "source_path": str(config.split_manifest_path),
@@ -697,6 +739,8 @@ def create_benchmark_contract(config: BenchmarkConfig) -> BenchmarkContract:
         # in the manifest still rejects incompatible reuse of this directory.
         run_dir=config.outputs_root,
         manifest=manifest,
+        split_frame=split_frame,
+        smiles_batch=batch,
     )
 
 
@@ -714,6 +758,22 @@ def write_run_manifest(contract: BenchmarkContract) -> Path:
             raise BenchmarkConfigError(
                 f"运行目录已被不同配置占用：{contract.run_dir}；请使用新的 outputs.root"
             )
+        for key in ("schema_version", "run_id", "dataset_sha256", "benchmark_config",
+                    "source_config_sha256", "source_config_snapshot", "smiles_preprocessing"):
+            if previous.get(key) != contract.manifest.get(key):
+                raise BenchmarkConfigError(f"严格 benchmark 的运行清单 {key} 不匹配，拒绝恢复")
+    resume = manifest_path.exists()
+    if contract.smiles_batch is not None:
+        write_config_snapshot(
+            contract.config.source_path, manifest_path.parent / "source_config.yaml",
+            contract.manifest["source_config_sha256"], resume=resume,
+        )
+        audit_dir = contract.config.artifact_output_dir / "docs"
+        if resume:
+            smiles.verify_audit(contract.smiles_batch.record, audit_dir)
+        else:
+            contract.smiles_batch.write(audit_dir)
+    if resume:
         return manifest_path
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = manifest_path.with_suffix(".json.tmp")

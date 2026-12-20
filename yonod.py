@@ -99,14 +99,11 @@ def _run_schema2_config(config_path: Path, requested_stage: Optional[str]) -> in
             try:
                 protocol = str(loaded.effective.get("evaluation", {}).get("protocol", ""))
                 if protocol == "frozen_train_external_test":
-                    from yonod.benchmark.frozen_external import FrozenExternalTestConfig, run_frozen_external_test
+                    from yonod.benchmark.frozen_external import run_frozen_external_test
 
-                    FrozenExternalTestConfig.from_file(config_path)
                     return int(run_frozen_external_test(config_path))
-                from yonod.benchmark.config import BenchmarkConfig
                 from yonod.benchmark.runner import run_benchmark
 
-                BenchmarkConfig.from_file(config_path)
                 return int(run_benchmark(config_path))
             except Exception as exc:
                 print(f"[error] benchmark 运行失败：{exc}", file=sys.stderr)

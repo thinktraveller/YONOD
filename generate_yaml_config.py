@@ -20,6 +20,10 @@ YONOD 数据集输入向导 (Dataset Input Wizard)
 import os
 import re
 import argparse
+import hashlib
+import json
+
+from yonod import smiles
 import sys
 import pandas as pd
 import numpy as np
@@ -169,209 +173,31 @@ def step1_collect_basic_info(*, config_generation_only: bool = False) -> Dict:
     }
 
 
-def _precheck_csv_format(file_path: str, encoding: str = 'utf-8') -> List[Dict]:
-    """
-    预检查 CSV 文件格式，检测字段数不一致的行
-
-    Args:
-        file_path: CSV 文件路径
-        encoding: 文件编码
-
-    Returns:
-        list: 问题行列表，每个元素为 {'line_num': int, 'expected': int, 'actual': int, 'content': str}
-    """
-    import csv
-
-    bad_lines = []
-
-    try:
-        with open(file_path, 'r', encoding=encoding, newline='') as f:
-            reader = csv.reader(f)
-            header = next(reader, None)
-            if header is None:
-                return []
-
-            expected_fields = len(header)
-
-            for line_num, row in enumerate(reader, start=2):  # 从第2行开始（第1行是表头）
-                # 电子表格有时会把尾部空行写为 `,,,,`。这些记录不含实际数据，
-                # 即使分隔符数量与表头不一致也不应当作为格式错误报告。
-                if not row or all(not field.strip() for field in row):
-                    continue
-
-                actual_fields = len(row)
-                if actual_fields != expected_fields:
-                    # 截断过长的内容，避免输出过多
-                    content_preview = ','.join(row)
-                    if len(content_preview) > 100:
-                        content_preview = content_preview[:100] + '...'
-                    bad_lines.append({
-                        'line_num': line_num,
-                        'expected': expected_fields,
-                        'actual': actual_fields,
-                        'content': content_preview
-                    })
-
-    except UnicodeDecodeError:
-        # 编码问题会在后续处理中捕获
-        pass
-
-    return bad_lines
-
-
-def _find_delimiter_only_empty_rows(file_path: str, encoding: str) -> List[int]:
-    """返回仅含逗号和空白字符的记录在文件中的零基行号。"""
-    empty_row_indices = []
-
-    with open(file_path, 'r', encoding=encoding, newline='') as f:
-        for row_index, line in enumerate(f):
-            if row_index == 0:
-                continue
-
-            stripped_line = line.strip()
-            if ',' in stripped_line and not stripped_line.strip(',').strip():
-                empty_row_indices.append(row_index)
-
-    return empty_row_indices
-
-
-def load_and_preview_dataset(dataset_path: str) -> pd.DataFrame:
-    """
-    加载数据集并展示基本信息
-
-    Args:
-        dataset_path: 数据集文件路径
-
-    Returns:
-        pd.DataFrame: 原始数据集
-
-    Raises:
-        UnicodeDecodeError: 如果CSV文件编码不是UTF-8
-        pd.errors.ParserError: 如果CSV格式错误且无法恢复
-    """
-    # 尝试的编码列表
-    encodings_to_try = ['utf-8', 'gbk', 'latin1']
-
-    df = None
-    used_encoding = None
-    parser_error = None
-    delimiter_only_empty_rows = []
-
-    for encoding in encodings_to_try:
+def load_and_preview_dataset(dataset_path: str, *, smiles_mode="legacy", return_source=False):
+    """Capture exact CSV fields and physical source lines before inference or filtering."""
+    for encoding in ("utf-8-sig", "gbk", "latin1"):
         try:
-            delimiter_only_empty_rows = _find_delimiter_only_empty_rows(dataset_path, encoding)
-            # 首先尝试严格模式读取
-            df = pd.read_csv(
-                dataset_path,
-                encoding=encoding,
-                skiprows=delimiter_only_empty_rows or None
-            )
-            used_encoding = encoding
-            if encoding != 'utf-8':
-                print(f"[OK] 使用 {encoding.upper()} 编码成功读取")
+            source = smiles.read_source(dataset_path, encoding=encoding, skip_blank=True)
             break
-
         except UnicodeDecodeError:
-            # 编码不匹配，尝试下一个
-            if encoding != encodings_to_try[-1]:
-                print(f"[!] {encoding.upper()} 编码读取失败，尝试其他编码...")
             continue
-
-        except pd.errors.ParserError as e:
-            parser_error = e
-            used_encoding = encoding
-            break
-
-    # 如果所有编码都失败（UnicodeDecodeError）
-    if df is None and parser_error is None:
-        raise UnicodeDecodeError(
-            'utf-8', b'', 0, 1,
-            f"无法使用 {', '.join(encodings_to_try)} 编码读取文件"
-        )
-
-    # 处理 ParserError：CSV 格式问题
-    if parser_error is not None:
-        print(f"\n[!] CSV 格式错误: {parser_error}")
-        print("\n正在分析问题行...")
-
-        # 预检查找出问题行
-        bad_lines = _precheck_csv_format(dataset_path, used_encoding)
-
-        if bad_lines:
-            print(f"\n[!] 发现 {len(bad_lines)} 行字段数不一致:")
-            print("-" * 70)
-            # 最多显示前 10 行问题
-            for i, bl in enumerate(bad_lines[:10]):
-                print(f"  行 {bl['line_num']}: 期望 {bl['expected']} 个字段，实际 {bl['actual']} 个")
-                print(f"       内容预览: {bl['content']}")
-            if len(bad_lines) > 10:
-                print(f"  ... 还有 {len(bad_lines) - 10} 行问题未显示")
-            print("-" * 70)
-
-            print("\n[?] 常见原因及修复建议:")
-            print("  1. 字段内容包含未转义的逗号 → 用引号包裹该字段")
-            print("  2. 引号不匹配（如单独的引号） → 检查并修复引号配对")
-            print("  3. 数据行被意外换行 → 检查该行是否被拆分到多行")
-            print("  4. 使用了错误的分隔符 → 确认使用逗号作为分隔符")
-
-        # 尝试使用宽松模式读取
-        print("\n[!] 尝试跳过问题行继续读取...")
-
-        try:
-            # pandas >= 1.3.0 使用 on_bad_lines 参数
-            df = pd.read_csv(
-                dataset_path,
-                encoding=used_encoding,
-                skiprows=delimiter_only_empty_rows or None,
-                on_bad_lines='warn'  # 'skip' 静默跳过，'warn' 显示警告
-            )
-            skipped_count = len(bad_lines) if bad_lines else 0
-            print(f"[OK] 已跳过 {skipped_count} 行问题数据，成功读取剩余数据")
-            print(f"[!] 警告: 跳过的行不会参与后续处理，请在源文件中修复问题行")
-
-        except TypeError:
-            # pandas < 1.3.0 使用旧参数
-            try:
-                df = pd.read_csv(
-                    dataset_path,
-                    encoding=used_encoding,
-                    skiprows=delimiter_only_empty_rows or None,
-                    error_bad_lines=False,
-                    warn_bad_lines=True
-                )
-                skipped_count = len(bad_lines) if bad_lines else 0
-                print(f"[OK] 已跳过 {skipped_count} 行问题数据，成功读取剩余数据")
-                print(f"[!] 警告: 跳过的行不会参与后续处理，请在源文件中修复问题行")
-
-            except Exception as fallback_error:
-                # 无法恢复，抛出原始错误
-                print(f"\n[X] 无法自动修复 CSV 格式问题")
-                print(f"    请手动检查并修复上述问题行后重试")
-                raise parser_error from fallback_error
-
-        except Exception as fallback_error:
-            # 无法恢复，抛出原始错误
-            print(f"\n[X] 无法自动修复 CSV 格式问题: {fallback_error}")
-            print(f"    请手动检查并修复上述问题行后重试")
-            raise parser_error from fallback_error
-
-    if delimiter_only_empty_rows:
-        print(f"[OK] 已忽略 {len(delimiter_only_empty_rows)} 行仅包含分隔符的空记录")
-
-    print(f"\n数据集基本信息:")
-    print(f"  总行数: {len(df)}")
-    print(f"  总列数: {len(df.columns)}")
-
-    # 检查是否有重复列名
-    duplicate_cols = df.columns[df.columns.duplicated()].tolist()
-    if duplicate_cols:
-        print(f"\n[!] 警告: 数据集存在重复列名，Pandas 已自动添加后缀: {duplicate_cols}")
-
-    print(f"\n列序号和列名称:")
-    for idx, col in enumerate(df.columns):
+    if source.frame.empty:
+        raise ValueError(f"{dataset_path} 没有可用数据行")
+    if smiles_mode == "legacy":
+        frame = pd.read_csv(source.path, encoding=source.encoding,
+                            skiprows=[line - 1 for line in source.blank_lines])
+        if len(frame) != len(source.frame):
+            raise ValueError(f"{source.path} CSV 预览与原始行不一致，拒绝跳行")
+    else:
+        frame = source.frame.copy()
+    frame.attrs["smiles_mode"] = smiles_mode
+    frame.attrs["source_lines"] = source.lines
+    print(f"\n数据集基本信息: {len(frame)} 行，{len(frame.columns)} 列，{source.encoding}")
+    if source.blank_lines:
+        print(f"已登记 {len(source.blank_lines)} 个空白记录")
+    for idx, col in enumerate(frame.columns):
         print(f"  [{idx}] {col}")
-
-    return df
+    return (frame, source) if return_source else frame
 
 
 # ==================== 步骤2: 逐列声明列角色和名称 ====================
@@ -493,6 +319,20 @@ def validate_numeric_column_allow_empty(df: pd.DataFrame, col_idx: int) -> Set[i
     return invalid_rows
 
 
+def _canonical_errors(column, *, allow_empty=False, product=False):
+    invalid = set()
+    for index, value in enumerate(column):
+        try:
+            parts = smiles.split_field(value, product=product)
+            if not parts and not allow_empty:
+                invalid.add(index)
+            for part in parts:
+                smiles.canonicalize(part)
+        except ValueError:
+            invalid.add(index)
+    return invalid
+
+
 def validate_smiles_column(df: pd.DataFrame, col_idx: int, allow_empty: bool = False) -> Set[int]:
     """
     验证SMILES列,返回非法行索引集合
@@ -510,6 +350,8 @@ def validate_smiles_column(df: pd.DataFrame, col_idx: int, allow_empty: bool = F
         set: 非法行索引集合
     """
     column = df.iloc[:, col_idx]
+    if df.attrs.get("smiles_mode") == "canonical":
+        return _canonical_errors(column, allow_empty=allow_empty)
     invalid_rows = set()
 
     for idx, value in enumerate(column):
@@ -570,6 +412,8 @@ def validate_product_column(df: pd.DataFrame, col_idx: int) -> Set[int]:
     注: 验证前会自动将逗号替换为点号以符合RDKit标准
     """
     column = df.iloc[:, col_idx]
+    if df.attrs.get("smiles_mode") == "canonical":
+        return _canonical_errors(column, product=True)
     invalid_rows = set()
 
     for idx, value in enumerate(column):
@@ -1212,7 +1056,8 @@ def step3_1_generate_invalid_report(
         f.write("|------|----------------|\n")
         for row_idx in sorted_invalid_rows:
             error_cols = [cfg['origin_name'] for cfg in row_error_map[row_idx]]
-            f.write(f"| {row_idx} | {', '.join(error_cols)} |\n")
+            line = df.attrs.get("source_lines", range(2, len(df) + 2))[row_idx]
+            f.write(f"| {line} | {', '.join(error_cols)} |\n")
 
         f.write("\n---\n\n")
 
@@ -1220,7 +1065,8 @@ def step3_1_generate_invalid_report(
         f.write("## 二、排除行详细信息\n\n")
 
         for row_idx in sorted_invalid_rows:
-            f.write(f"### 行 {row_idx}\n\n")
+            line = df.attrs.get("source_lines", range(2, len(df) + 2))[row_idx]
+            f.write(f"### 行 {line}\n\n")
 
             # 提取该行数据
             row_data = df.iloc[row_idx]
@@ -1294,168 +1140,34 @@ def step3_3_generate_normalized_dataset(
     if all_invalid_rows:
         print(f"  跳过 {len(all_invalid_rows)} 个非法行")
 
-    # 按角色分组
-    role_groups = {
-        'reactant': [],
-        'others': [],
-        'condition': [],
-        'product': [],
-        'label': []
-    }
-
-    for config in all_column_configs:
-        role_groups[config['role']].append(config)
-
-    # 第一次扫描: 确定每个列名的最大 SMILES 数量
-    max_reactant_count = {}  # {reactant_name: max_count}
-    max_others_count = {}  # {others_name: max_count}
-
-    for row_idx in valid_row_indices:
-        row_data = df.iloc[row_idx]
-
-        # 统计每个 reactant 列的最大 SMILES 数量（保留用户指定的名称）
-        for config in role_groups['reactant']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-            if pd.notna(value) and str(value).strip():
-                smiles_parts = split_smiles(str(value))
-                if new_name not in max_reactant_count:
-                    max_reactant_count[new_name] = 0
-                max_reactant_count[new_name] = max(max_reactant_count[new_name], len(smiles_parts))
-
-        # 统计others
-        for config in role_groups['others']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-            if pd.notna(value) and str(value).strip():
-                smiles_parts = split_smiles(str(value))
-                if new_name not in max_others_count:
-                    max_others_count[new_name] = 0
-                max_others_count[new_name] = max(max_others_count[new_name], len(smiles_parts))
-
-    for name, count in max_reactant_count.items():
-        print(f"  最大{name}数量: {count}")
-    for name, count in max_others_count.items():
-        print(f"  最大{name}数量: {count}")
-
-    # 构建最终列名列表(按顺序)
-    final_columns = []
-
-    # reactant列（保留用户指定的名称）
-    for config in role_groups['reactant']:
-        name = config['name']
-        if name in max_reactant_count:
-            count = max_reactant_count[name]
-            if count == 1:
-                final_columns.append(name)
-            else:
-                for i in range(count):
-                    final_columns.append(f'{name}-{i+1}')
-        else:
-            # 如果所有行都为空，仍然保留一列
-            final_columns.append(name)
-
-    # others列
-    for config in role_groups['others']:
-        name = config['name']
-        if name in max_others_count:
-            count = max_others_count[name]
-            if count == 1:
-                final_columns.append(name)
-            else:
-                for i in range(count):
-                    final_columns.append(f'{name}-{i+1}')
-        else:
-            # 如果所有行都为空,仍然保留一列
-            final_columns.append(name)
-
-    # condition列
-    for config in role_groups['condition']:
-        final_columns.append(config['name'])
-
-    # product列
-    for config in role_groups['product']:
-        final_columns.append(config['name'])
-
-    # label列
-    for config in role_groups['label']:
-        final_columns.append(config['name'])
-
+    # Determine width per declared field, then always assign fragment 1 to
+    # the first expanded column, including rows containing a single molecule.
+    output = {}
     if sample_id_col is not None:
-        if sample_id_col in final_columns:
-            raise ValueError("规范数据集的角色列名与 sample ID 列冲突")
-        final_columns.insert(0, sample_id_col)
-
-    # 第二次扫描: 填充数据
-    normalized_rows = []
-
-    for row_idx in valid_row_indices:
-        row_data = df.iloc[row_idx]
-        normalized_row = {col: '' for col in final_columns}  # 初始化为空字符串
-        if sample_id_col is not None:
-            normalized_row[sample_id_col] = df[sample_id_col].iloc[row_idx]
-
-        # 填充 reactant（按用户指定的名称单独处理每个列）
-        for config in role_groups['reactant']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-
-            if pd.notna(value) and str(value).strip():
-                smiles_parts = split_smiles(str(value))
-                if len(smiles_parts) == 1:
-                    if new_name in normalized_row:
-                        normalized_row[new_name] = smiles_parts[0]
-                else:
-                    for i, smiles in enumerate(smiles_parts):
-                        col_name_indexed = f'{new_name}-{i+1}'
-                        if col_name_indexed in normalized_row:
-                            normalized_row[col_name_indexed] = smiles
-
-        # 填充others
-        for config in role_groups['others']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-
-            if pd.notna(value) and str(value).strip():
-                smiles_parts = split_smiles(str(value))
-                if len(smiles_parts) == 1:
-                    if new_name in normalized_row:
-                        normalized_row[new_name] = smiles_parts[0]
-                else:
-                    for i, smiles in enumerate(smiles_parts):
-                        col_name_indexed = f'{new_name}-{i+1}'
-                        if col_name_indexed in normalized_row:
-                            normalized_row[col_name_indexed] = smiles
-
-        # 填充condition
-        for config in role_groups['condition']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-            normalized_row[new_name] = value if pd.notna(value) else ''
-
-        # 填充product
-        for config in role_groups['product']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-            normalized_row[new_name] = str(value).strip() if pd.notna(value) else ''
-
-        # 填充label
-        for config in role_groups['label']:
-            col_name = config['origin_name']
-            new_name = config['name']
-            value = row_data[col_name]
-            normalized_row[new_name] = value if pd.notna(value) else ''
-
-        normalized_rows.append(normalized_row)
-
-    # 转换为DataFrame(按final_columns顺序)
-    normalized_df = pd.DataFrame(normalized_rows, columns=final_columns)
+        output[sample_id_col] = [df[sample_id_col].iloc[i] for i in valid_row_indices]
+    for role in ("reactant", "others", "condition", "product", "label"):
+        for config in all_column_configs:
+            if config["role"] != role:
+                continue
+            name = config["name"]
+            values = [df[config["origin_name"]].iloc[i] for i in valid_row_indices]
+            if role in ("reactant", "others"):
+                split = smiles.split_field if df.attrs.get("smiles_mode") == "canonical" else split_smiles
+                expanded = [split(str(value)) if pd.notna(value) and str(value).strip() else [] for value in values]
+            elif role == "product":
+                expanded = [[str(value).strip() if pd.notna(value) else ""] for value in values]
+            else:
+                expanded = [[value] for value in values]
+            width = max([1, *map(len, expanded)])
+            config["prepared_columns"] = []
+            for index in range(width):
+                column = name if width == 1 else f"{name}-{index + 1}"
+                if column in output:
+                    raise ValueError(f"展开后的列名冲突：{column!r}")
+                output[column] = [parts[index] if index < len(parts) else "" for parts in expanded]
+                config["prepared_columns"].append(column)
+    final_columns = list(output)
+    normalized_df = pd.DataFrame(output)
 
     # 将NaN替换为空字符串（确保空值显示为空字符串而非NaN）
     normalized_df = normalized_df.fillna('')
@@ -1475,6 +1187,58 @@ def step3_3_generate_normalized_dataset(
         print(f"  {', '.join(final_columns[:10])}...")
 
     return normalized_path
+
+
+_MOLECULAR_KEYS = {"reactant": "reactants", "product": "products", "others": "others"}
+
+
+def _save_smiles_mapping(source, configs, prepared_path, id_col, mode):
+    """Persist original and prepared lineage before saving the task YAML."""
+    prepared = smiles.read_source(prepared_path)
+    folder = prepared.path.parent
+    config_folder = Path(__file__).resolve().parent / "config"
+    fields, rows = {}, []
+    for item in configs:
+        if item["role"] not in _MOLECULAR_KEYS:
+            continue
+        for index, column in enumerate(item["prepared_columns"], 1):
+            fields[column] = {"column": item["origin_name"], "fragment": index,
+                              "role": _MOLECULAR_KEYS[item["role"]]}
+    failures = []
+    for index, (line, identifier) in enumerate(zip(source.lines, source.frame[id_col])):
+        invalid = [item for item in configs if index in item["invalid_rows"]]
+        reason = ", ".join(item["origin_name"] for item in invalid)
+        rows.append({"line": line, "id": identifier, "excluded": reason})
+        if mode == "canonical":
+            for item in invalid:
+                column = item["origin_name"]
+                if item["role"] in _MOLECULAR_KEYS:
+                    raw = source.frame[column].iloc[index]
+                    try:
+                        parts = smiles.split_field(raw, product=item["role"] == "product")
+                        if not parts:
+                            raise ValueError("必需分子为空")
+                        for part in parts:
+                            smiles.canonicalize(part)
+                    except ValueError as exc:
+                        failures.append({"source_file": source.path.name, "source_sha256": source.sha256,
+                                         "encoding": source.encoding, "source_line": line, "sample_id": identifier,
+                                         "role": _MOLECULAR_KEYS[item["role"]], "source_column": column,
+                                         "raw_value": raw, "status": "parse_error" if raw.strip() else "empty",
+                                         "reason": str(exc)})
+    record = {"schema": "yonod.smiles-mapping/v1", "mode": mode, "id_column": id_col,
+              "original": {"path": _config_path_reference(source.path, config_folder),
+                           "encoding": source.encoding, "sha256": source.sha256},
+              "prepared_sha256": prepared.sha256, "columns": fields, "rows": rows}
+    path = folder / "smiles_mapping.json"
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if failures:
+        pd.DataFrame(failures).to_csv(folder / "smiles_audit.csv", index=False, encoding="utf-8")
+        first = failures[0]
+        raise ValueError(f"{source.path} CSV 第 {first['source_line']} 行 ID {first['sample_id']!r} "
+                         f"列 {first['source_column']!r}：{first['reason']}。已保留审计，请修正后重新准备。")
+    return {"path": _config_path_reference(path, config_folder),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def step3_orchestrate(
@@ -2156,17 +1920,18 @@ def generate_fixed_dataset(df, all_invalid_rows, project_folder, project_name):
     return fixed_path
 
 
-def select_stable_sample_id(normalized_dataset_path: str, *, preserve_text: bool = False) -> str:
+def select_stable_sample_id(normalized_dataset_path: str, *, preserve_text: bool = False, frame=None) -> str:
     """Require a user-declared unique ID before a schema-2 run is written.
 
     The old wizard silently relied on a row position.  A row position is not a
     portable artifact identity, so schema-2 deliberately makes this a visible
     selection and verifies uniqueness against the normalized population.
     """
-    frame = pd.read_csv(
-        normalized_dataset_path,
-        **({'dtype': str, 'keep_default_na': False} if preserve_text else {}),
-    )
+    if frame is None:
+        frame = pd.read_csv(
+            normalized_dataset_path,
+            **({'dtype': str, 'keep_default_na': False} if preserve_text else {}),
+        )
     if frame.empty:
         raise ValueError("规范数据集为空，无法声明稳定 sample ID")
     columns = list(frame.columns)
@@ -2286,7 +2051,14 @@ def save_config_file(
         )),
     }
 
-    if normalized_dataset_path:
+    if normalized_dataset_path and all("prepared_columns" in c for c in all_column_configs):
+        for item in all_column_configs:
+            if item["role"] == "label":
+                column_roles["label"] = item["name"]
+            else:
+                key = "conditions" if item["role"] == "condition" else _MOLECULAR_KEYS[item["role"]]
+                column_roles[key].extend(item["prepared_columns"])
+    elif normalized_dataset_path:
         # 读取规范数据集的实际列名
         normalized_df = pd.read_csv(normalized_dataset_path, nrows=0)
         actual_columns = normalized_df.columns.tolist()
@@ -2446,7 +2218,9 @@ def save_config_file(
     try:
         temporary.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding='utf-8')
         from yonod.config.loader import load_run_config
-        load_run_config(temporary)
+        loaded = load_run_config(temporary)
+        if smiles_mapping is not None:
+            smiles.read_training_batch(loaded, audit_dir=Path(project_folder) / "feature" / "docs")
         os.replace(temporary, config_path)
     finally:
         if temporary.exists():
@@ -2496,6 +2270,8 @@ def validate_config_file(config_path: str) -> bool:
         if not dataset_path.is_file():
             print(f"[X] YAML 所引用的数据集不存在: {dataset_path}")
             return False
+        if "smiles_mapping" in loaded.effective["dataset"]:
+            smiles.read_training_batch(loaded)
         print("[OK] 配置文件验证通过")
         print(f"    项目名称: {loaded.effective['project_name']}")
         print(f"    阶段: {loaded.effective['stage']}")
@@ -2648,16 +2424,12 @@ def _generate_yaml_config() -> int:
         if smiles_mode in ("canonical", "legacy"):
             break
         print("请输入 canonical 或 legacy")
-    df = load_and_preview_dataset(basic_info['dataset_path'])
-    print("\n稳定 sample ID 仅用于记录对齐；该列不会作为目标或模型输入。")
-    source_sample_id = select_stable_sample_id(basic_info['dataset_path'], preserve_text=True)
-    # Preserve identifiers as written (e.g. 001 or NA), independently of
-    # numerical/SMILES inference used to preview the other source columns.
-    source_ids = pd.read_csv(
-        basic_info['dataset_path'], usecols=[source_sample_id],
-        dtype={source_sample_id: str}, keep_default_na=False,
+    df, source = load_and_preview_dataset(
+        basic_info['dataset_path'], smiles_mode=smiles_mode, return_source=True,
     )
-    df[source_sample_id] = source_ids[source_sample_id]
+    print("\n稳定 sample ID 仅用于记录对齐；该列不会作为目标或模型输入。")
+    source_sample_id = select_stable_sample_id(basic_info['dataset_path'], frame=source.frame)
+    df[source_sample_id] = source.frame[source_sample_id]
 
     print("\n" + "=" * 60)
     print("步骤1完成!")
@@ -2695,6 +2467,9 @@ def _generate_yaml_config() -> int:
     print("\n" + "=" * 60)
     print("步骤3完成!")
     print("=" * 60)
+    mapping_link = _save_smiles_mapping(
+        source, all_configs, output_paths["normalized_dataset"], source_sample_id, smiles_mode,
+    )
 
     # 步骤4: 指定描述符
     print("\n接下来将进入步骤4: 指定描述符")
@@ -2762,6 +2537,7 @@ def _generate_yaml_config() -> int:
         report_formats=report_formats,
         sample_id_col=stable_sample_id,
         smiles_mode=smiles_mode,
+        smiles_mapping=mapping_link,
         config_output_path=str(
             Path(__file__).resolve().parent / 'config' / f"{basic_info['project_name']}.yaml"
         ),

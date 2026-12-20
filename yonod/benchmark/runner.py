@@ -244,7 +244,7 @@ def _run_benchmark_impl(
         split_manifest = create_split_manifest(contract)
         print("[split] generated a new manifest from the declared grouping strategy")
     else:
-        frame_for_split = config.validate_dataset()
+        frame_for_split = contract.split_frame
         split_manifest = load_external_split_manifest(
             config.split_manifest_path,
             sample_ids=frame_for_split[config.sample_id_col].astype(str).tolist(),
@@ -269,7 +269,7 @@ def _run_benchmark_impl(
     interrupted = state.recover_stale_running(stale_seconds)
     print("[plan] run_id={0} theoretical_tasks={1} requeued={2} interrupted={3}".format(contract.run_id, len(specs), requeued, interrupted))
 
-    frame = config.validate_dataset()
+    frame = contract.smiles_batch.frame
     sample_ids = frame[config.sample_id_col].astype(str).tolist()
     labels = frame[config.label_col].astype(float).to_numpy()
     numeric_contract = config.raw["numeric_contract"]

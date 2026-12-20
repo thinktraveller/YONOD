@@ -68,7 +68,11 @@ def _assign_groups_to_folds(group_sizes: pd.Series, n_splits: int, seed: int) ->
 def create_split_manifest(contract: BenchmarkContract) -> pd.DataFrame:
     """Create the sole reusable split plan for every candidate in one run."""
     config = contract.config
-    frame = config.validate_dataset().copy()
+    # Precomputed keys and the established grouping protocols operate on the
+    # original table, independently of any model's molecular preprocessing.
+    frame = getattr(contract, "split_frame", None)
+    if frame is None:
+        frame = config.validate_dataset()
     n_samples = len(frame)
     n_splits = int(config.cv["n_splits"])
     n_repeats = int(config.cv["n_repeats"])
