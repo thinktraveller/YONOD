@@ -38,7 +38,10 @@ _TOP_LEVEL_KEYS = frozenset({
     "schema_version", "project_name", "stage", "dataset", "descriptors",
     "artifacts", "models", "model_params", "evaluation", "outputs", "benchmark", "metadata", "hpo",
 })
-_DATASET_KEYS = frozenset({"path", "sample_id_col", "column_roles", "numeric_conditions"})
+_DATASET_KEYS = frozenset({
+    "path", "sample_id_col", "column_roles", "numeric_conditions",
+    "smiles_preprocessing", "smiles_mapping",
+})
 _COLUMN_ROLE_KEYS = frozenset({
     "label", "reactants", "products", "others", "conditions", "categoricals",
 })
@@ -114,10 +117,62 @@ def _validate_schema_version(raw: Mapping[str, Any]) -> None:
         )
 
 
+def resolve_policy(dataset: Mapping[str, Any]) -> dict[str, str]:
+    """Only absence of the entire block selects historical behaviour."""
+    if "smiles_preprocessing" not in dataset:
+        return {"mode": "legacy", "source": "implicit_legacy"}
+    field = "dataset.smiles_preprocessing"
+    value = _as_mapping(dataset["smiles_preprocessing"], field)
+    _reject_unknown(value, frozenset({"mode"}), field)
+    mode = value.get("mode")
+    if mode not in ("canonical", "legacy"):
+        raise ConfigContractError(f"{field}.mode 必须明确为 canonical 或 legacy")
+    return {"mode": mode, "source": "explicit"}
+
+
+def _validate_smiles_protocol(config: Mapping[str, Any]) -> None:
+    if resolve_policy(config["dataset"])["mode"] != "canonical":
+        return
+    for i, spec in enumerate(config.get("descriptors") or ()):
+        params = spec.get("params", {})
+        raw_profile = (params.get("profile") == "vjethbkm" or
+                       "profile" not in params and ("input_normalization" in params
+                                                    or "blank_or_invalid_component" in params))
+        if (spec["descriptor"].lower() == "mfp" and raw_profile
+                or params.get("input_normalization") == "raw_csv_value"):
+            raise ConfigContractError(
+                f"dataset.smiles_preprocessing.mode=canonical 与 descriptors[{i}].params "
+                "的原文协议 (vjethbkm/raw_csv_value) 冲突，请选择 legacy"
+            )
+    protocol = (config.get("benchmark") or {}).get("reproduction_protocol", {})
+    def needs_original(value: Any) -> bool:
+        if isinstance(value, Mapping):
+            return any(needs_original(v) for v in value.values())
+        if isinstance(value, list):
+            return any(needs_original(v) for v in value)
+        return isinstance(value, str) and any(
+            key in value.lower() for key in ("paper_exact", "vjethbkm", "raw_csv_value")
+        )
+    if needs_original(protocol) or needs_original((config.get("evaluation") or {}).get("protocol")):
+        raise ConfigContractError(
+            "dataset.smiles_preprocessing.mode=canonical 与原文复现协议 "
+            f"benchmark.reproduction_protocol / evaluation.protocol 冲突：{protocol}，请使用 legacy"
+        )
+
+
 def _validate_dataset(raw: Mapping[str, Any], *, stage: str) -> None:
     _reject_unknown(raw, _DATASET_KEYS, "dataset")
     _require_string(raw.get("path"), "dataset.path")
     _require_string(raw.get("sample_id_col"), "dataset.sample_id_col")
+    resolve_policy(raw)
+    if "smiles_mapping" in raw:
+        field = "dataset.smiles_mapping"
+        link = _as_mapping(raw["smiles_mapping"], field)
+        _reject_unknown(link, frozenset({"path", "sha256"}), field)
+        _require_string(link.get("path"), field + ".path")
+        digest = _require_string(link.get("sha256"), field + ".sha256")
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ConfigContractError(f"{field}.sha256 必须为 64 位小写十六进制摘要")
     roles = _as_mapping(raw.get("column_roles"), "dataset.column_roles")
     _reject_unknown(roles, _COLUMN_ROLE_KEYS, "dataset.column_roles")
 
@@ -144,6 +199,9 @@ def _validate_dataset(raw: Mapping[str, Any], *, stage: str) -> None:
                         )
                     assigned_molecular_columns[column] = name
     conditions = parsed_roles.get("conditions", [])
+    if (set(assigned_molecular_columns) | set(parsed_roles.get("categoricals", []))) & {
+            raw["sample_id_col"], label}:
+        raise ConfigContractError("dataset.column_roles 分子列或类别列不能是样本 ID 或标签")
     protected = {str(raw["sample_id_col"])}
     for name in (*molecular_roles, "categoricals"):
         protected.update(parsed_roles.get(name, []))
@@ -406,6 +464,8 @@ def validate_run_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
     models = _validate_models(mapping, required=stage in {"train", "all", "benchmark"})
     _validate_model_params(mapping, models)
     _validate_evaluation(mapping.get("evaluation"))
+    _validate_benchmark(mapping.get("benchmark"), stage=stage)
+    _validate_smiles_protocol(mapping)
     # The HPO contract is pure data: disabled and feature-only configurations
     # do not import the optional search engine or a model implementation.
     from yonod.hpo.contracts import HPOContractError, validate_hpo_declaration
@@ -420,7 +480,6 @@ def validate_run_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
     if stage == "benchmark":
         _validate_frozen_external_evaluation(mapping.get("evaluation"))
     _validate_outputs(mapping.get("outputs"))
-    _validate_benchmark(mapping.get("benchmark"), stage=stage)
     if "metadata" in mapping and not isinstance(mapping["metadata"], Mapping):
         raise ConfigContractError("metadata 必须是 mapping")
     return copy.deepcopy(dict(mapping))

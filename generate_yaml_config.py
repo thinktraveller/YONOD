@@ -2240,6 +2240,8 @@ def save_config_file(
     report_formats: List[str],
     sample_id_col: str,
     config_output_path: Optional[str] = None,
+    smiles_mode: str = "canonical",
+    smiles_mapping: Optional[Dict] = None,
 ) -> str:
     """
     保存 schema-2 YAML 运行配置。
@@ -2383,14 +2385,6 @@ def save_config_file(
     normalized_ids = ids.astype(str).str.strip()
     if ids.isna().any() or (normalized_ids == "").any() or normalized_ids.duplicated().any():
         raise ValueError("sample_id_col 必须在规范数据集中为唯一且非空的稳定 ID")
-    if config_output_path is not None:
-        inferred_ids = pd.read_csv(effective_dataset_path, usecols=[sample_id_col.strip()])[sample_id_col.strip()]
-        if inferred_ids.isna().any() or inferred_ids.astype(str).tolist() != ids.astype(str).tolist():
-            raise ValueError(
-                "当前建模读取规则会改变 sample ID 文本（如 001 或 NA）；"
-                "未发布 YAML。请事先明确准备带非数字前缀的稳定文本 ID（如 record-001），"
-                "并保留原 ID 的对应关系。"
-            )
 
     # The dedicated generator publishes research YAML in root config/; the
     # existing launcher wizard keeps its prior default destination.
@@ -2424,6 +2418,7 @@ def save_config_file(
         'dataset': {
             'path': dataset_reference,
             'sample_id_col': sample_id_col.strip(),
+            'smiles_preprocessing': {'mode': smiles_mode},
             'column_roles': column_roles,
         },
         'descriptors': descriptor_configs,
@@ -2441,6 +2436,9 @@ def save_config_file(
             'legacy_metadata': metadata,
         },
     }
+
+    if smiles_mapping is not None:
+        config['dataset']['smiles_mapping'] = smiles_mapping
 
     # Validate exactly as the public runtime will before publishing.  An
     # invalid wizard output must never become a delayed yonod.py failure.
@@ -2501,6 +2499,7 @@ def validate_config_file(config_path: str) -> bool:
         print("[OK] 配置文件验证通过")
         print(f"    项目名称: {loaded.effective['project_name']}")
         print(f"    阶段: {loaded.effective['stage']}")
+        print(f"    分子预处理: {loaded.smiles_policy['mode']} ({loaded.smiles_policy['source']})")
         print(f"    数据集: {dataset_path}")
         return True
     except Exception as e:
@@ -2644,6 +2643,11 @@ def _generate_yaml_config() -> int:
     print("\n" + "=" * 60)
     print("加载数据集...")
     print("=" * 60)
+    while True:
+        smiles_mode = input("分子预处理 [canonical] 或 legacy（保留原处理流程）: ").strip() or "canonical"
+        if smiles_mode in ("canonical", "legacy"):
+            break
+        print("请输入 canonical 或 legacy")
     df = load_and_preview_dataset(basic_info['dataset_path'])
     print("\n稳定 sample ID 仅用于记录对齐；该列不会作为目标或模型输入。")
     source_sample_id = select_stable_sample_id(basic_info['dataset_path'], preserve_text=True)
@@ -2757,6 +2761,7 @@ def _generate_yaml_config() -> int:
         metadata=metadata,
         report_formats=report_formats,
         sample_id_col=stable_sample_id,
+        smiles_mode=smiles_mode,
         config_output_path=str(
             Path(__file__).resolve().parent / 'config' / f"{basic_info['project_name']}.yaml"
         ),

@@ -9,6 +9,7 @@ points will switch to it in step 30.8.
 from __future__ import annotations
 
 import copy
+import warnings
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -19,7 +20,7 @@ from yaml.events import AliasEvent
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from .contracts import (
-    MISSING, ConfigContractError, resolve_config_path, validate_operation_config,
+    MISSING, ConfigContractError, resolve_config_path, resolve_policy, validate_operation_config,
     validate_prediction_config, validate_run_config,
 )
 
@@ -36,6 +37,10 @@ class LoadedRunConfig:
     explicit_yaml: Dict[str, Any]
     effective: Dict[str, Any]
     explicit_cli: Dict[str, Any]
+
+    @property
+    def smiles_policy(self) -> dict[str, str]:
+        return resolve_policy(self.effective["dataset"])
 
 
 @dataclass(frozen=True)
@@ -284,10 +289,20 @@ def load_run_config(
         raise ConfigLoadError(str(exc)) from exc
     effective = merge_config_layers(library_defaults, validated_yaml, explicit_cli)
     effective = normalise_model_aliases(effective)
+    if not isinstance(effective.get("dataset"), Mapping) or any(
+        effective["dataset"].get(k, MISSING) != validated_yaml["dataset"].get(k, MISSING)
+        for k in ("smiles_preprocessing", "smiles_mapping")
+    ):
+        raise ConfigLoadError("dataset.smiles_preprocessing 与 smiles_mapping 仅按 YAML 声明生效，禁止覆盖")
     try:
         validated_effective = validate_run_config(effective)
     except ConfigContractError as exc:
         raise ConfigLoadError(f"合并后的运行配置无效：{exc}") from exc
+    if "smiles_preprocessing" not in validated_yaml["dataset"]:
+        warnings.warn(
+            f"{source_path.name} 未声明 dataset.smiles_preprocessing，按 legacy 原流程处理分子输入",
+            UserWarning, stacklevel=2,
+        )
     if validated_effective["stage"] != "benchmark":
         from .output_layout import task_root
 

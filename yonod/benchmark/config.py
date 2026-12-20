@@ -27,6 +27,7 @@ from ..config.contracts import ConfigContractError, resolve_config_path
 from ..config.loader import ConfigLoadError, load_run_config
 from ..model_factory import ModelConfigurationError, resolve_model_config
 from ..features.numeric_conditions import NumericConditionsError, normalise_numeric_contract, parse_numeric_frame
+from ..smiles import resolve_policy
 from .layout import resolve_benchmark_output_layout
 
 
@@ -193,6 +194,7 @@ class BenchmarkConfig:
         path.
         """
         source_path = Path(path).resolve()
+        source_sha256 = _sha256_file(source_path)
         try:
             loaded = load_run_config(source_path)
         except (ConfigLoadError, ConfigContractError) as exc:
@@ -202,7 +204,10 @@ class BenchmarkConfig:
             raise BenchmarkConfigError(
                 "严格 benchmark 配置必须声明 stage: benchmark；普通 outer_kfold 配置不能替代 manifest 外部折协议"
             )
-        return cls._from_schema2(source_path, effective)
+        config = cls._from_schema2(source_path, effective)
+        if source_sha256 != config.raw["source_config_sha256"]:
+            raise BenchmarkConfigError("严格 benchmark 配置在读取时发生变化")
+        return config
 
     @classmethod
     def from_paper_exact_json(cls, path: Path | str) -> "BenchmarkConfig":
@@ -227,6 +232,13 @@ class BenchmarkConfig:
         block = raw.get("benchmark", raw)
         if not isinstance(block, Mapping):
             raise BenchmarkConfigError("benchmark 节点必须是 mapping")
+        for declaration in (raw, block, raw.get("dataset"), block.get("dataset")):
+            if isinstance(declaration, Mapping) and "smiles_preprocessing" in declaration:
+                if resolve_policy(declaration)["mode"] != "legacy":
+                    raise BenchmarkConfigError(
+                        "paper_exact_5x5 的 MFP 与 OHE 要求 raw_csv_value，"
+                        "与 dataset.smiles_preprocessing.mode=canonical 冲突"
+                    )
         protocol = str(block.get("evaluation_protocol", ""))
         reproduction = block.get("reproduction_protocol", {})
         reproduction_name = str(reproduction.get("name", "")) if isinstance(reproduction, Mapping) else ""
@@ -419,6 +431,9 @@ class BenchmarkConfig:
             "project_name": raw["project_name"],
             "numeric_contract": numeric_contract,
             "dataset_roles": copy.deepcopy(dict(roles)),
+            "dataset": copy.deepcopy(dict(dataset)),
+            "smiles_policy": resolve_policy(dataset),
+            "source_config_sha256": _sha256_file(source_path),
         }
         for field in ("population_id", "dataset_id"):
             if field in benchmark:

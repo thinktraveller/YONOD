@@ -34,6 +34,7 @@ from ..universal.report_text import (
     evaluation_rows, format_duration, metric_explanation_html, metric_explanation_markdown,
 )
 from ..runtime_identity import runtime_identity, require_runtime_identity
+from ..smiles import resolve_policy
 
 
 EXTERNAL_PROTOCOL = "frozen_train_external_test"
@@ -179,14 +180,19 @@ class FrozenExternalTestConfig:
     outputs_root: Path
     report_formats: tuple[str, ...]
     raw: Dict[str, Any]
+    smiles_policy: Dict[str, str]
+    source_config_sha256: str
 
     @classmethod
     def from_file(cls, path: Path | str) -> "FrozenExternalTestConfig":
         source_path = Path(path).resolve()
+        source_sha256 = _sha256_file(source_path)
         try:
             effective = load_run_config(source_path).effective
         except (ConfigLoadError, ConfigContractError) as exc:
             raise FrozenExternalTestError(str(exc)) from exc
+        if source_sha256 != _sha256_file(source_path):
+            raise FrozenExternalTestError("冻结外部测试配置在读取时发生变化")
         if effective.get("stage") != "benchmark":
             raise FrozenExternalTestError("冻结外部测试配置必须声明 stage: benchmark")
         evaluation = effective.get("evaluation")
@@ -255,6 +261,8 @@ class FrozenExternalTestConfig:
             outputs_root=output_root,
             report_formats=_normalise_report_formats(outputs.get("report_formats")),
             raw=copy.deepcopy(dict(effective)),
+            smiles_policy=resolve_policy(dataset),
+            source_config_sha256=source_sha256,
         )
         # This is deliberately part of configuration loading: identity, audit,
         # mapping and train/test disjointness fail before descriptor/model work.

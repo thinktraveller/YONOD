@@ -19,6 +19,14 @@ stage: all  # features 仅生成编码；train 另需 artifacts.input_manifest�
 dataset:
   path: ./dataset/benchmark_smoke_fixture.csv
   sample_id_col: reaction_id
+  # 新建任务默认 canonical。RDKit 对已声明分子逐列生成规范异构 SMILES，保留点分片段。
+  # legacy 沿用原解析和编码规则。旧 YAML 仅在缺少整个块时按 legacy 执行并提示。
+  # vjethbkm、raw_csv_value 和论文原文 OHE 必须沿用 legacy。预测从训练包恢复，不接受覆盖。
+  smiles_preprocessing:
+    mode: canonical  # canonical | legacy。不能为 null 或空对象。
+  # 向导准备表另带 smiles_mapping: {path: <映射 JSON>, sha256: <文件摘要>}。
+  # 该引用与原表、准备表和行列顺序绑定。直接输入训练就绪的 CSV 时省略，不能自动拆列。
+  # 划分与审计使用的辅助列无需声明为模型输入。只有兼具分子角色的 OHE 列随策略处理。
   column_roles:
     label: yield
     reactants: [reactant_1_smiles, reactant_2_smiles]
