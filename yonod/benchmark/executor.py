@@ -21,12 +21,15 @@ from typing import Any, Dict, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
+from yonod import smiles
 from yonod.features.numeric_conditions import (
     NumericConditionsError, NumericConditionsTransformer, numeric_input_identity,
 )
 
 from .config import BenchmarkContract
+from .fold_integrity import verify_fold
 from .layout import resolve_benchmark_output_layout
+from .task_state import TaskSpec
 from yonod.runtime_identity import runtime_identity, require_runtime_identity
 
 
@@ -471,7 +474,11 @@ def _quarantine_incomplete_hpo_fold(
             }
             if any(payload.get(key) != value for key, value in expected.items()):
                 raise ValueError("元数据身份与当前任务不一致")
-            _verify_existing_hpo_fold(metadata_path, Path(layout.run_dir))
+            if contract.manifest.get("schema_version") == 3:
+                spec = TaskSpec(contract.run_id, contract.config_hash, split_id, descriptor, model, repeat, fold)
+                verify_fold(contract, spec, part, metadata_only=True)
+            else:
+                _verify_existing_hpo_fold(metadata_path, Path(layout.run_dir))
     except Exception as exc:
         raise FoldExecutionError("孤立 HPO 折输出损坏或身份冲突，拒绝恢复：{0}".format(orphan)) from exc
     digest = hashlib.sha256(orphan.read_bytes()).hexdigest()
@@ -562,6 +569,16 @@ def execute_fold(
     features are passed through untouched because their construction is
     descriptor-specific and already complete before this boundary.
     """
+    record = contract.manifest.get("smiles_preprocessing")
+    if "smiles_policy" in contract.config.raw or contract.manifest.get("schema_version") == 3:
+        smiles.validate_record(record)
+        if (contract.manifest.get("schema_version") != 3
+                or record != contract.manifest["benchmark_config"].get("smiles_preprocessing")
+                or contract.smiles_batch is None or contract.smiles_batch.record != record):
+            raise FoldExecutionError("严格折的 SMILES 策略或本批输入与运行清单不符")
+    feature_spec = next(
+        (dict(item) for item in contract.config.feature_sets if item["name"] == descriptor), None
+    )
     require_runtime_identity(
         contract.manifest["benchmark_config"].get("runtime_identity"),
         runtime_identity(descriptors=contract.config.feature_sets, models=contract.config.models,
@@ -620,7 +637,9 @@ def execute_fold(
     effective_model_kwargs, protocol_seed = _effective_model_kwargs(
         contract, part, model, requested_model_kwargs
     )
-    suffix = "{0}__{1}__r{2:02d}__f{3:02d}".format(descriptor, model, repeat, fold)
+    spec = TaskSpec(contract.run_id, contract.config_hash, str(part["split_id"].iloc[0]),
+                    descriptor, model, repeat, fold)
+    suffix = spec.output_stem
     layout = resolve_benchmark_output_layout(contract.run_dir)
     prediction_path = layout.predictions / (suffix + ".parquet")
     metadata_path = layout.folds / (suffix + ".json")
@@ -631,18 +650,22 @@ def execute_fold(
         )
     try:
         existing = _result_from_existing(prediction_path, metadata_path)
-        if hpo_raw and hpo_raw.get("enabled") and model in hpo_raw.get("models", []):
-            _verify_existing_hpo_fold(metadata_path, layout.run_dir)
-        return existing
     except FileNotFoundError:
         pass
+    else:
+        if record is not None:
+            verify_fold(contract, spec, part)
+        elif hpo_raw and hpo_raw.get("enabled") and model in hpo_raw.get("models", []):
+            _verify_existing_hpo_fold(metadata_path, layout.run_dir)
+        return existing
     hpo_audit = None
     if hpo_raw and hpo_raw.get("enabled") and model in hpo_raw.get("models", []):
         if schema2_model_config is None:
             raise FoldExecutionError("HPO 必须经 schema-2 模型工厂接入")
         from yonod.hpo.strict import select_strict_outer_parameters
         if fold_transformer is not None:
-            ohe_factory = lambda: type(fold_transformer)(fold_transformer.component_cols)
+            from .fold_preprocessors import ReactionComponentOHE
+            ohe_factory = lambda: ReactionComponentOHE.from_spec(feature_spec)
         else:
             ohe_factory = None
         hpo_audit = select_strict_outer_parameters(
@@ -654,6 +677,7 @@ def execute_fold(
             feature_matrix=X_smiles, categorical_frame=component_frame,
             ohe_factory=ohe_factory, numeric_frame=numeric_frame,
             numeric_contract=numeric_contract,
+            smiles_preprocessing=record, feature_spec=feature_spec,
             task_budget=task_budget,
         )
         schema2_model_config = copy.deepcopy(dict(schema2_model_config))
@@ -738,11 +762,9 @@ def execute_fold(
         if numeric_frame is not None:
             numeric_state_path = model_dir / ("numeric-" + uuid.uuid4().hex + ".json")
             _atomic_write_json(numeric_state, numeric_state_path)
-        feature_spec = next(
-            (dict(item) for item in contract.config.feature_sets if item["name"] == descriptor), None
-        )
         bundle = {
-            "schema_version": "yonod_strict_model_bundle/v1",
+            "schema_version": "yonod_strict_model_bundle/v2" if record else "yonod_strict_model_bundle/v1",
+            **({"smiles_preprocessing": record} if record else {}),
             "run_id": contract.run_id, "config_hash": contract.config_hash,
             "descriptor": descriptor, "model": model,
             "repeat": repeat, "fold": fold,
@@ -897,6 +919,8 @@ def execute_fold(
         "software_versions": _software_versions(),
         "prediction_path": str(prediction_path),
         "diagnostic": diagnostic_record,
+        **({"smiles_preprocessing": record,
+            "prediction_sha256": hashlib.sha256(prediction_path.read_bytes()).hexdigest()} if record else {}),
         **({"hpo": hpo_audit} if hpo_audit is not None else {}),
     }
     if model_metadata:

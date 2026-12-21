@@ -191,6 +191,15 @@ def _mfp_component_audit(
     }
 
 
+def _array_digest(matrix: np.ndarray, ids: np.ndarray, mask: np.ndarray) -> str:
+    """Bind the computed bytes as well as the input/configuration cache key."""
+    sha = hashlib.sha256()
+    for array in (matrix, ids, mask):
+        sha.update(_canonical_json([array.dtype.str, list(array.shape)]).encode("utf-8"))
+        sha.update(np.ascontiguousarray(array).tobytes())
+    return sha.hexdigest()
+
+
 def _write_artifact(
     path: Path,
     X_smiles: np.ndarray,
@@ -239,7 +248,21 @@ def load_descriptor_artifact(
     except Exception as exc:
         raise DescriptorArtifactError(f"无法读取描述符文件 {path.name}：{exc}") from exc
 
-    if metadata.get("artifact_schema_version") != ARTIFACT_SCHEMA_VERSION:
+    version = metadata.get("artifact_schema_version")
+    if version == 2:
+        from yonod.smiles import feature_binding, validate_record
+        record = metadata.get("smiles_preprocessing")
+        try:
+            validate_record(record)
+            if metadata.get("arrays_sha256") != _array_digest(X_smiles, sample_ids, valid_mask):
+                raise DescriptorArtifactError("描述符矩阵、掩码或 ID 文件内容已更改")
+            config = metadata["descriptor_config"]
+            if config.get("smiles_binding") != feature_binding(record, config["smiles_cols"]):
+                raise DescriptorArtifactError("描述符包与 SMILES 身份不一致")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DescriptorArtifactError(f"描述符包 SMILES 记录无效：{exc}") from exc
+    elif (version != ARTIFACT_SCHEMA_VERSION or "smiles_preprocessing" in metadata
+          or "smiles_binding" in metadata.get("descriptor_config", {})):
         raise DescriptorArtifactError("描述符文件 schema 版本不受支持")
     if X_smiles.ndim != 2:
         raise DescriptorArtifactError("X_smiles 必须是二维矩阵")
@@ -276,6 +299,7 @@ def prepare_descriptor_artifact(
     sample_id_name: str = "dataframe_index",
     compute: Optional[Callable[..., Any]] = None,
     config_path: Path | None = None,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
 ) -> DescriptorPreparation:
     """Reuse a matching artifact or atomically compute and persist a new one."""
     current_sample_ids = _sample_id_array(df, sample_ids)
@@ -285,6 +309,10 @@ def prepare_descriptor_artifact(
     config = _normalise_config(
         descriptor, resolved_feature_id, smiles_cols, smiles_roles, mode, descriptor_config, sample_id_name, config_path
     )
+    if smiles_preprocessing is not None:
+        from yonod.smiles import feature_binding, validate_record
+        validate_record(smiles_preprocessing)
+        config["smiles_binding"] = feature_binding(smiles_preprocessing, smiles_cols)
     fingerprint = dataset_fingerprint(df, smiles_cols, current_sample_ids)
     path = descriptor_artifact_path(directory, resolved_feature_id)
     cache_miss_reason = "描述符文件不存在"
@@ -325,6 +353,7 @@ def prepare_descriptor_artifact(
         smiles_roles=dict(smiles_roles or {}),
         mode=mode,
         descriptor_config=compute_options,
+        **({"smiles_preprocessing": smiles_preprocessing} if smiles_preprocessing is not None else {}),
     )
     require_runtime_identity(
         config["runtime_identity"],
@@ -338,7 +367,10 @@ def prepare_descriptor_artifact(
     if X_smiles.ndim != 2 or X_smiles.shape[0] != int(valid_mask.sum()):
         raise DescriptorArtifactError("描述符计算返回的矩阵与 valid_mask 无法对齐")
     metadata = {
-        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
+        "artifact_schema_version": 2 if smiles_preprocessing is not None else ARTIFACT_SCHEMA_VERSION,
+        **({"smiles_preprocessing": smiles_preprocessing,
+            "arrays_sha256": _array_digest(X_smiles, current_sample_ids, valid_mask)}
+           if smiles_preprocessing is not None else {}),
         "descriptor": descriptor.lower(),
         "descriptor_config": config,
         "dataset_fingerprint": fingerprint,

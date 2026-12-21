@@ -16,7 +16,7 @@ import json
 import os
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
@@ -27,8 +27,9 @@ import yaml
 
 from yonod.artifacts.reader import ArtifactReadError, load_feature_artifact, publish_feature_artifact
 from yonod.config.contracts import resolve_config_path
-from yonod.config.loader import LoadedRunConfig, load_run_config
+from yonod.config.loader import ManifestDumper, LoadedRunConfig, load_run_config
 from yonod.descriptors.registry import FeatureRegistryError, FeatureSpec, normalise_feature_specs
+from yonod import smiles
 from yonod.provenance import feature_dataset_identity
 from yonod.runtime_identity import runtime_identity, require_runtime_identity
 from yonod.features.numeric_conditions import (
@@ -36,8 +37,10 @@ from yonod.features.numeric_conditions import (
 )
 
 
-FEATURE_SERVICE_SCHEMA_VERSION = "1.0"
-_RAW_MISSING_SENTINEL = "\u0000YONOD_MISSING_V1\u0000"
+FEATURE_SERVICE_SCHEMA_VERSION = "2.0"
+# NumPy drops trailing NULs in fixed-width Unicode arrays. A leading NUL
+# is unambiguous because it is rejected in submitted text cells.
+_RAW_MISSING_SENTINEL = "\u0000YONOD_MISSING_V2"
 
 
 class FeatureServiceError(ValueError):
@@ -99,7 +102,8 @@ def _atomic_yaml(path: Path, payload: Mapping[str, Any]) -> None:
     temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            yaml.safe_dump(dict(payload), handle, allow_unicode=True, sort_keys=False)
+            yaml.dump(dict(payload), handle, Dumper=ManifestDumper,
+                      allow_unicode=True, sort_keys=False)
         os.replace(temporary, path)
     finally:
         if temporary.exists():
@@ -108,7 +112,9 @@ def _atomic_yaml(path: Path, payload: Mapping[str, Any]) -> None:
 
 def _normalise_specs(config: Mapping[str, Any]) -> list[FeatureSpec]:
     try:
-        return normalise_feature_specs(config["descriptors"], label_col=None)
+        roles = config["dataset"]["column_roles"]
+        specs = normalise_feature_specs(config["descriptors"], label_col=roles.get("label"))
+        return [resolve_ohe_spec(spec, roles) for spec in specs]
     except (FeatureRegistryError, KeyError) as exc:
         raise FeatureServiceError(f"features 描述符配置无效：{exc}") from exc
 
@@ -128,14 +134,35 @@ def _expand_column(name: str, available: Sequence[str]) -> list[str]:
     return sorted(matched, key=lambda column: int(column.rsplit("-", 1)[1]))
 
 
+def resolve_ohe_spec(spec: FeatureSpec, roles: Mapping[str, Any]) -> FeatureSpec:
+    if spec.lifecycle != "fold_transform":
+        return spec
+    available = list(dict.fromkeys([*_all_smiles_columns(roles), *(roles.get("categoricals") or [])]))
+    columns = []
+    for key in spec.columns:
+        selected = _expand_column(key, available)
+        if not selected:
+            raise FeatureServiceError(f"{spec.id}.columns 未声明为类别或分子列：{key}")
+        columns.extend(selected)
+    if len(set(columns)) != len(columns):
+        raise FeatureServiceError(f"{spec.id}.columns 展开后有重复列")
+    return replace(spec, columns=tuple(columns))
+
+
 def _resolve_static_inputs(
     spec: FeatureSpec,
     roles: Mapping[str, Any],
 ) -> tuple[list[str], Dict[str, list[str]]]:
     all_columns = _all_smiles_columns(roles)
     if spec.descriptor == "drfp" or spec.mode == "reaction":
-        reactants = list(roles.get("reactants", []) or [])
-        products = list(roles.get("products", []) or [])
+        selected = []
+        for declared in spec.columns:
+            values = _expand_column(declared, all_columns)
+            if not values or any(c in (roles.get("others") or []) for c in values):
+                raise FeatureServiceError(f"{spec.id}.columns 应仅选反应物或产物，请用 extra_reactants 添加其他组分")
+            selected.extend(values)
+        reactants = [c for c in (selected or all_columns) if c in (roles.get("reactants") or [])]
+        products = [c for c in (selected or all_columns) if c in (roles.get("products") or [])]
         extras: list[str] = []
         for declared in spec.extra_reactants:
             resolved = _expand_column(declared, roles.get("others") or [])
@@ -177,6 +204,7 @@ def _production_feature_computer(
     *,
     config_path: Path | None = None,
     reject_invalid_components: bool = False,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, Mapping[str, Any] | None]:
     """Delegate static generation to the existing production feature builder."""
     from yonod.universal.feature_builder import build_universal_features
@@ -201,6 +229,7 @@ def _production_feature_computer(
             "_chemical_vae_diagnostic_sink": diagnostic_sink,
         },
         reject_invalid_components=reject_invalid_components,
+        smiles_preprocessing=smiles_preprocessing,
     )
     diagnostics: Mapping[str, Any] | None = None
     if diagnostic_sink is not None:
@@ -208,25 +237,17 @@ def _production_feature_computer(
     return np.asarray(matrix), np.asarray(valid_mask), diagnostics
 
 
-def _validate_feature_frame(config: Mapping[str, Any], dataset_path: Path) -> tuple[pd.DataFrame, np.ndarray, Dict[str, Any]]:
-    if not dataset_path.is_file():
-        raise FeatureServiceError(f"features 数据集不存在：{dataset_path}")
-    try:
-        frame = pd.read_csv(dataset_path)
-    except Exception as exc:
-        raise FeatureServiceError(f"无法读取 features 数据集：{exc}") from exc
-    dataset = config["dataset"]
-    sample_id_col = dataset["sample_id_col"]
-    if sample_id_col not in frame.columns:
-        raise FeatureServiceError(f"数据集缺少 sample_id_col：{sample_id_col}")
-    raw_ids = frame[sample_id_col]
-    if raw_ids.isna().any():
-        raise FeatureServiceError("sample_id 不能包含空值")
-    sample_ids = raw_ids.astype(str).to_numpy(dtype=np.str_)
-    if any(not value.strip() for value in sample_ids.tolist()) or len(set(sample_ids.tolist())) != len(sample_ids):
-        raise FeatureServiceError("sample_id 必须是唯一的非空字符串")
-    roles = dict(dataset["column_roles"])
-    return frame, sample_ids, roles
+def validate_feature_input(artifact, batch: smiles.SmilesBatch, columns: Sequence[str]) -> None:
+    """Compare only feature inputs. Labels and conditions have separate contracts."""
+    saved = artifact.manifest.get("smiles_preprocessing")
+    if not saved:
+        raise FeatureServiceError("旧特征包缺少 smiles_preprocessing，请通过 features 或 all 重新生成")
+    smiles.validate_record(saved)
+    current = batch.record
+    if smiles.feature_binding(saved, columns) != smiles.feature_binding(current, columns):
+        raise FeatureServiceError("特征包 smiles_preprocessing 规则、RDKit、原文或映射与数据不匹配")
+    if artifact.manifest["lifecycle"] != "derived":
+        smiles.verify_audit(saved, artifact.manifest_path.parents[2] / "docs")
 
 
 def _feature_identity(
@@ -359,6 +380,7 @@ def _status_payload(
     status_path: Path,
     numeric_block_path: Path | None = None,
     numeric_identity: str | None = None,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     records = []
     for item in features:
@@ -379,6 +401,7 @@ def _status_payload(
     return {
         "schema_version": FEATURE_SERVICE_SCHEMA_VERSION,
         "kind": "yonod_feature_run_status",
+        "smiles_preprocessing": smiles_preprocessing,
         "run_id": run_id,
         "status": status,
         "source_config_filename": source_config.name,
@@ -412,8 +435,10 @@ def _publish_fold_transform_raw_input(
     destination: Path,
     artifact_id: str,
     runtime: Mapping[str, Any],
+    record: Mapping[str, Any],
 ) -> Path:
     columns = list(spec.columns)
+    molecular = [c for c in columns if c in record["batch"]["columns"]]
     missing = [column for column in columns if column not in frame.columns]
     if missing:
         raise FeatureServiceError(f"{spec.id} 的折内类别列不存在：{', '.join(missing)}")
@@ -436,7 +461,10 @@ def _publish_fold_transform_raw_input(
             "semantic": "raw_categorical_columns",
         },
         lifecycle="fold_transform",
+        smiles_preprocessing=record,
         metadata={
+            "resolved_columns": columns,
+            "molecular_columns": molecular,
             "feature_spec": spec.to_dict(),
             "runtime_identity": dict(runtime),
             "fold_transform": {
@@ -444,6 +472,7 @@ def _publish_fold_transform_raw_input(
                 "fit_scope": "training_fold_only",
                 "parameters": dict(spec.params),
                 "input_columns": columns,
+                "molecular_columns": molecular,
                 "missing_sentinel": _RAW_MISSING_SENTINEL,
             }
         },
@@ -456,20 +485,29 @@ def _execute_one_feature(
     frame: pd.DataFrame,
     sample_ids: np.ndarray,
     roles: Mapping[str, Any],
-    dataset_identity: str,
+    batch: smiles.SmilesBatch,
+    id_col: str,
     artifacts_root: Path,
     computer: FeatureComputer,
     config_path: Path,
 ) -> FeatureStatus:
     try:
-        runtime = runtime_identity(descriptors=[spec.to_dict()], config_path=config_path)
         if spec.lifecycle == "fold_transform":
             columns = list(spec.columns)
+        else:
+            columns, feature_roles = _resolve_static_inputs(spec, roles)
+        dataset_identity = feature_dataset_identity(
+            frame, sample_id_col=id_col, column_roles=roles, source_columns=columns,
+            smiles_preprocessing=batch.record,
+        )
+        runtime = runtime_identity(descriptors=[spec.to_dict()], config_path=config_path)
+        if spec.lifecycle == "fold_transform":
             feature_identity = _feature_identity(spec, columns=columns, smiles_roles={}, runtime=runtime)
             artifact_id = _artifact_id(spec, dataset_identity, feature_identity)
             destination = artifacts_root / "features" / artifact_id
             if destination.exists():
                 artifact = load_feature_artifact(destination / "manifest.yaml", expected_artifact_id=artifact_id)
+                validate_feature_input(artifact, batch, columns)
                 if artifact.manifest["sources"].get("dataset_identity") != dataset_identity or artifact.manifest["sources"].get("feature_config_identity") != feature_identity:
                     raise FeatureServiceError("已有 OHE 原始输入包的身份与本次请求不一致，拒绝覆盖")
                 return FeatureStatus(spec.id, spec.descriptor, spec.lifecycle, "reused", artifact_id,
@@ -477,12 +515,11 @@ def _execute_one_feature(
             manifest = _publish_fold_transform_raw_input(
                 spec=spec, frame=frame, sample_ids=sample_ids, dataset_identity=dataset_identity,
                 feature_identity=feature_identity, destination=destination, artifact_id=artifact_id,
-                runtime=runtime,
+                runtime=runtime, record=batch.record,
             )
             return FeatureStatus(spec.id, spec.descriptor, spec.lifecycle, "ready", artifact_id,
                                  manifest, feature_identity, "已保存折内 OHE 的原始类别输入；未执行全量 fit")
 
-        columns, feature_roles = _resolve_static_inputs(spec, roles)
         missing = [column for column in columns if column not in frame.columns]
         if missing:
             raise FeatureServiceError(f"{spec.id} 的 SMILES 输入列不存在：{', '.join(missing)}")
@@ -494,12 +531,13 @@ def _execute_one_feature(
         destination = artifacts_root / "features" / artifact_id
         if destination.exists():
             artifact = load_feature_artifact(destination / "manifest.yaml", expected_artifact_id=artifact_id)
+            validate_feature_input(artifact, batch, columns)
             if artifact.manifest["sources"].get("dataset_identity") != dataset_identity or artifact.manifest["sources"].get("feature_config_identity") != feature_identity:
                 raise FeatureServiceError("已有特征包的身份与本次请求不一致，拒绝覆盖")
             return FeatureStatus(spec.id, spec.descriptor, spec.lifecycle, "reused", artifact_id,
                                  artifact.manifest_path, feature_identity, "命中已验证的静态特征缓存")
 
-        generated = computer(spec, frame, columns, feature_roles)
+        generated = computer(spec, frame.loc[:, columns], columns, feature_roles)
         require_runtime_identity(runtime, runtime_identity(descriptors=[spec.to_dict()], config_path=config_path))
         if not isinstance(generated, tuple) or len(generated) not in {2, 3}:
             raise FeatureServiceError("特征计算器必须返回 (matrix, valid_mask) 或加 diagnostics 的三元组")
@@ -530,7 +568,9 @@ def _execute_one_feature(
             feature_config_identity=feature_identity,
             column_structure={"kind": "named", "names": names},
             lifecycle="static_descriptor",
+            smiles_preprocessing=batch.record,
             metadata={
+                "molecular_columns": columns,
                 "feature_spec": spec.to_dict(),
                 "runtime_identity": runtime,
                 "resolved_columns": columns,
@@ -552,6 +592,7 @@ def run_features(
     *,
     feature_computer: FeatureComputer | None = None,
     allow_all: bool = False,
+    batch: smiles.SmilesBatch | None = None,
 ) -> FeatureRunResult:
     """Compute/reuse all requested features and return only durable references.
 
@@ -568,33 +609,37 @@ def run_features(
     artifacts_root = resolve_config_path(loaded.path, config["artifacts"]["output_dir"])
     from yonod.config.output_layout import create_task_layout, task_root
     create_task_layout(task_root(loaded.path, config))
-    computer = feature_computer or partial(_production_feature_computer, config_path=loaded.path)
-    dataset_path = resolve_config_path(loaded.path, config["dataset"]["path"])
     dataset_identity: str | None = None
     numeric_identity: str | None = None
     numeric_block_path: Path | None = None
 
     try:
-        frame, sample_ids, roles = _validate_feature_frame(config, dataset_path)
+        batch = batch or smiles.read_training_batch(
+            loaded, audit_dir=task_root(loaded.path, config) / "feature" / "docs",
+        )
+        if artifacts_root != task_root(loaded.path, config) / "feature":
+            batch.write(artifacts_root / "docs")
+        frame, roles = batch.frame, config["dataset"]["column_roles"]
+        sample_ids = frame[config["dataset"]["sample_id_col"]].to_numpy(dtype=np.str_)
+        computer = feature_computer or partial(
+            _production_feature_computer, config_path=loaded.path, smiles_preprocessing=batch.record,
+        )
         dataset_identity = feature_dataset_identity(
             frame,
             sample_id_col=config["dataset"]["sample_id_col"],
-            column_roles=roles,
+            column_roles=roles, smiles_preprocessing=batch.record,
         )
         numeric_contract = normalise_numeric_contract(config["dataset"])
         if numeric_contract["columns"]:
             source_columns = [entry["source"] for entry in numeric_contract["columns"]]
             id_col = str(config["dataset"]["sample_id_col"])
-            raw_numeric = pd.read_csv(
-                dataset_path, usecols=[id_col, *source_columns], keep_default_na=False
-            )
-            if len(raw_numeric) != len(frame) or raw_numeric[id_col].astype(str).tolist() != sample_ids.tolist():
-                raise FeatureServiceError("数值原始列与 features sample_id/行序不一致")
+            raw_numeric = frame.loc[:, [id_col, *source_columns]]
             numeric_identity = numeric_input_identity(raw_numeric, sample_ids, numeric_contract)
             numeric_block_path = publish_numeric_block(
                 artifacts_root, raw_numeric, sample_ids, numeric_contract
             )
     except Exception as exc:
+        failed = exc.batch if isinstance(exc, smiles.SmilesInputError) else batch
         run_id = _run_id(None, specs)
         status_path = artifacts_root / "feature_runs" / f"{run_id}.yaml"
         failures = tuple(
@@ -604,7 +649,7 @@ def run_features(
         )
         _atomic_yaml(status_path, _status_payload(
             run_id=run_id, status="failed", source_config=loaded.path, dataset_identity=None,
-            features=failures, status_path=status_path,
+            features=failures, status_path=status_path, smiles_preprocessing=failed.record if failed else None,
         ))
         return FeatureRunResult(run_id, "failed", status_path, None, failures)
 
@@ -613,7 +658,7 @@ def run_features(
     results = tuple(
         _execute_one_feature(
             spec=spec, frame=frame, sample_ids=sample_ids, roles=roles,
-            dataset_identity=dataset_identity, artifacts_root=artifacts_root, computer=computer,
+            batch=batch, id_col=config["dataset"]["sample_id_col"], artifacts_root=artifacts_root, computer=computer,
             config_path=loaded.path,
         )
         for spec in specs
@@ -623,7 +668,7 @@ def run_features(
     terminal = "ready" if successes and not failures else "partial" if successes else "failed"
     _atomic_yaml(status_path, _status_payload(
         run_id=run_id, status=terminal, source_config=loaded.path, dataset_identity=dataset_identity,
-        features=results, status_path=status_path,
+        features=results, status_path=status_path, smiles_preprocessing=batch.record,
         numeric_block_path=numeric_block_path, numeric_identity=numeric_identity,
     ))
     return FeatureRunResult(

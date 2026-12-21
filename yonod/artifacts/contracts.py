@@ -18,7 +18,7 @@ _STATUSES = frozenset({"ready", "partial", "failed"})
 _TOP_LEVEL_KEYS = frozenset({
     "schema_version", "artifact_id", "feature_id", "lifecycle", "status", "files",
     "matrix", "samples", "validity", "sources", "derived_from", "failure", "created_at",
-    "metadata", "diagnostics",
+    "metadata", "diagnostics", "smiles_preprocessing",
 })
 _FILE_KEYS = frozenset({"path", "sha256", "bytes"})
 
@@ -158,10 +158,16 @@ def validate_artifact_manifest(raw: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate the artifact contract without importing any generator library."""
     manifest = _as_mapping(raw, "产物 manifest")
     _reject_unknown(manifest, _TOP_LEVEL_KEYS, "产物 manifest")
-    if str(manifest.get("schema_version")) != ARTIFACT_SCHEMA_VERSION:
-        raise ArtifactContractError(
-            f"schema_version 必须为 {ARTIFACT_SCHEMA_VERSION!r}"
-        )
+    version = manifest.get("schema_version")
+    if version == "2.1":
+        from yonod.smiles import digest
+        record = _as_mapping(manifest.get("smiles_preprocessing"), "smiles_preprocessing")
+        if (not isinstance(record.get("rules"), Mapping) or not isinstance(record.get("batch"), Mapping)
+                or record.get("rules_sha256") != digest(record["rules"])
+                or record.get("batch_sha256") != digest(record["batch"])):
+            raise ArtifactContractError("smiles_preprocessing 规则或输入摘要不完整")
+    elif str(version) != ARTIFACT_SCHEMA_VERSION or "smiles_preprocessing" in manifest:
+        raise ArtifactContractError("特征包版本无效或与 smiles_preprocessing 冲突")
     _require_identifier(manifest.get("artifact_id"), "artifact_id")
     _require_identifier(manifest.get("feature_id"), "feature_id")
     lifecycle = _require_string(manifest.get("lifecycle"), "lifecycle")
@@ -205,7 +211,12 @@ def artifact_content_identity(raw: Mapping[str, Any]) -> str:
     manifest = validate_artifact_manifest(raw)
     identity = copy.deepcopy(manifest)
     identity.pop("created_at", None)
-    identity.pop("metadata", None)
+    metadata = identity.pop("metadata", None)
+    if "smiles_preprocessing" in identity:
+        from yonod.smiles import feature_binding
+        identity["smiles_preprocessing"] = feature_binding(
+            identity["smiles_preprocessing"], (metadata or {}).get("resolved_columns"),
+        )
     for record in identity.get("files", {}).values():
         record.pop("path", None)
     payload = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

@@ -53,6 +53,10 @@ class TaskSpec:
     fold: int
 
     @property
+    def output_stem(self) -> str:
+        return f"{self.descriptor}__{self.model}__r{self.repeat:02d}__f{self.fold:02d}"
+
+    @property
     def task_key(self) -> str:
         return "{0}__{1}__{2}__{3}__r{4:02d}__f{5:02d}".format(
             self.run_id,
@@ -125,6 +129,8 @@ def collect_output_record(
 
 def verify_output_record(record: Mapping[str, Any], expected: TaskSpec) -> Optional[str]:
     """Return ``None`` only when the persisted output is still reusable."""
+    if not isinstance(record, Mapping):
+        return "折级输出记录应为对象"
     try:
         actual = collect_output_record(
             Path(str(record["prediction_path"])),
@@ -226,10 +232,33 @@ class TaskStateStore:
             (task_key, _utc_now(), from_status, to_status, message),
         )
 
-    def sync_tasks(self, specs: Iterable[TaskSpec]) -> int:
+    def sync_tasks(self, specs: Iterable[TaskSpec], *, exact: bool = False) -> int:
         """Insert planned tasks and reject an incompatible identity reuse."""
         count = 0
         with self._transaction() as connection:
+            if exact:
+                specs = list(specs)
+                keys = {spec.task_key for spec in specs}
+                registered = {row[0] for row in connection.execute("SELECT task_key FROM tasks")}
+                if (len(keys) != len(specs) or len({spec.output_stem for spec in specs}) != len(keys)
+                        or (registered and registered != keys)):
+                    raise TaskStateError("SQLite 已登记的任务与当前配置或切分成员不一致，拒绝恢复")
+                invalid = connection.execute(
+                    "SELECT task_key FROM tasks WHERE "
+                    "(status != 'succeeded' AND output_record_json IS NOT NULL) "
+                    "OR (status = 'succeeded' AND (attempts < 1 OR completed_at_utc IS NULL))"
+                ).fetchone()
+                if invalid:
+                    raise TaskStateError(f"SQLite 状态与折级成功记录冲突：{invalid[0]}")
+                conflict = connection.execute(
+                    """SELECT t.task_key FROM tasks AS t
+                       LEFT JOIN (SELECT task_key, MAX(id) AS id FROM task_events GROUP BY task_key) AS last
+                       ON last.task_key = t.task_key
+                       LEFT JOIN task_events AS e ON e.id = last.id
+                       WHERE e.id IS NULL OR e.to_status != t.status"""
+                ).fetchone()
+                if conflict:
+                    raise TaskStateError(f"SQLite 折状态与最近一次状态转换不符：{conflict[0]}")
             for spec in specs:
                 existing = connection.execute(
                     "SELECT * FROM tasks WHERE task_key = ?", (spec.task_key,)
@@ -256,8 +285,10 @@ class TaskStateStore:
                 count += 1
         return count
 
-    def audit_succeeded_outputs(self) -> int:
-        """Requeue succeeded tasks whose files are missing, altered or mismatched."""
+    def audit_succeeded_outputs(
+        self, *, validate: Optional[Callable[[TaskSpec, Mapping[str, Any]], None]] = None,
+    ) -> int:
+        """Strict runs reject mismatches before any new tasks can be claimed."""
         requeued = 0
         with self._transaction() as connection:
             rows = connection.execute("SELECT * FROM tasks WHERE status = 'succeeded'").fetchall()
@@ -270,9 +301,15 @@ class TaskStateStore:
                     record = json.loads(row["output_record_json"] or "{}")
                 except json.JSONDecodeError:
                     record = {}
+                if validate is not None:
+                    if not isinstance(record, Mapping):
+                        raise TaskStateError(f"折级成功记录格式无效：{spec.task_key}")
+                    validate(spec, record)
                 reason = verify_output_record(record, spec)
                 if reason is None:
                     continue
+                if validate is not None:
+                    raise TaskStateError(f"折级成功记录不匹配：{spec.task_key}，{reason}")
                 message = "成功输出审计失败，已重新排队：{0}".format(reason)
                 connection.execute(
                     """UPDATE tasks SET status='pending', completed_at_utc=NULL,

@@ -149,6 +149,8 @@ def build_reaction_smarts_from_df(
         # 提取反应物
         reactants = []
         for col in reactant_cols:
+            if row[col] is None:
+                continue
             smi = str(row[col]).strip()
             if smi and smi != "(无)" and smi.lower() != "nan":
                 reactants.append(smi)
@@ -156,6 +158,8 @@ def build_reaction_smarts_from_df(
         # 提取产物
         products = []
         for col in product_cols:
+            if row[col] is None:
+                continue
             smi = str(row[col]).strip()
             if smi and smi != "(无)" and smi.lower() != "nan":
                 products.append(smi)

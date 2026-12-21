@@ -46,7 +46,7 @@ class MAFDescriptor(BaseDescriptor):
         self.output_dim = n_bits
 
     def featurize(
-        self, smiles_list: List[str]
+        self, smiles_list: List[str], *, complete_input: bool = False
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute MAF for a batch of multi-molecule SMILES strings.
 
@@ -86,6 +86,9 @@ class MAFDescriptor(BaseDescriptor):
 
                 mol = Chem.MolFromSmiles(comp_smi)
                 if mol is None:
+                    if complete_input:
+                        valid_count = 0
+                        break
                     # RDKit 解析失败 → 跳过该组分 (但不标记整个反应失败)
                     continue
 

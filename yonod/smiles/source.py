@@ -88,6 +88,20 @@ def split_field(value: str, *, product: bool = False) -> list[str]:
     return parts
 
 
+def split_legacy_field(value: str) -> list[str]:
+    """Retain the wizard's original delimiter priority and quoting rules."""
+    value = value.strip()
+    parts = [value]
+    for sep in (",", ";", " "):
+        if sep in value:
+            fields = [s.strip() for s in value.split(sep) if s.strip()]
+            fields = [s for s in fields if s not in (".", ",", ";", " ")]
+            if fields:
+                parts = fields
+                break
+    return [s[1:-1].strip() if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"') else s for s in parts]
+
+
 def load_mapping(dataset: Mapping[str, Any], config_path: Path | str) -> dict[str, Any] | None:
     """A declared mapping must be present and bound to both original and prepared data."""
     if "smiles_mapping" not in dataset:
@@ -125,4 +139,36 @@ def check_mapping(mapping: Mapping[str, Any], source: SourceCSV, columns: list[s
     if (not set(columns).issubset(fields) or
             any(fields[c]["column"] not in origin.frame for c in columns)):
         raise ValueError("dataset.smiles_mapping 缺少分子列或原始列")
+    # Verify declared fragment indices and text, even when a mapping file
+    # was edited along with its checksum. Never infer widths from a new batch.
+    grouped = {}
+    for target, spec in fields.items():
+        if (target not in source.frame or spec.get("column") not in origin.frame or
+                type(spec.get("fragment")) is not int or spec["fragment"] < 1 or
+                spec.get("role") not in {"reactants", "products", "others"}):
+            raise ValueError(f"dataset.smiles_mapping 展开列记录无效：{target}")
+        grouped.setdefault((spec["column"], spec["role"]), []).append(target)
+    positions = [i for i, row in enumerate(rows) if not row["excluded"]]
+    original = origin.frame
+    if mode == "legacy":
+        original = pd.read_csv(origin.path, encoding=origin.encoding,
+                               skiprows=[line - 1 for line in origin.blank_lines])
+        if len(original) != len(origin.frame):
+            raise ValueError("dataset.smiles_mapping 旧表行数不一致")
+    for (column, role), targets in grouped.items():
+        targets.sort(key=lambda name: fields[name]["fragment"])
+        if [fields[c]["fragment"] for c in targets] != list(range(1, len(targets) + 1)):
+            raise ValueError(f"dataset.smiles_mapping 片段序号不连续：{column}")
+        if len(targets) > 1 and any(not c.endswith(f"-{i}") for i, c in enumerate(targets, 1)):
+            raise ValueError(f"dataset.smiles_mapping 展开列与片段序号不符：{column}")
+        actual = source.frame[targets].values.tolist()
+        for j, i in enumerate(positions):
+            value = original[column].iloc[i]
+            text = "" if pd.isna(value) else str(value).strip()
+            if role == "products" or not text:
+                pieces = [text]
+            else:
+                pieces = split_field(text) if mode == "canonical" else split_legacy_field(text)
+            if actual[j] != pieces + [""] * (len(targets) - len(pieces)):
+                raise ValueError(f"dataset.smiles_mapping 源表第 {origin.lines[i]} 行 {column!r} 与准备表不符")
     return origin

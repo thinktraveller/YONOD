@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from yonod.config.output_layout import combination_name
+from yonod import smiles
 
 from .contracts import validate_hpo_declaration
 from .folds import make_inner_folds
@@ -39,9 +40,12 @@ def select_strict_outer_parameters(
     categorical_frame: pd.DataFrame | None, ohe_factory: Any | None,
     numeric_frame: pd.DataFrame | None, numeric_contract: Mapping[str, Any] | None,
     source_frame: pd.DataFrame | None = None,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
+    feature_spec: Mapping[str, Any] | None = None,
     task_budget: ActiveBudgetLedger | None = None,
     final_budget: ActiveBudgetLedger | None = None,
     purpose: str = "outer_fold",
+    published_final: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a winner from strict outer-train or full development rows."""
     hpo = validate_hpo_declaration(
@@ -105,7 +109,22 @@ def select_strict_outer_parameters(
             "sha256": hashlib.sha256(np.ascontiguousarray(static_train).tobytes()).hexdigest(),
         }
     else:
-        feature_content = {"categorical_rows": categorical_train.astype(str).to_dict(orient="records")}
+        feature_content = {
+            "categorical_columns": list(categorical_train.columns),
+            "categorical_rows": categorical_train.astype(object).where(
+                pd.notna(categorical_train), None
+            ).to_dict(orient="records"),
+        }
+    molecular_identity = {}
+    if smiles_preprocessing is not None:
+        smiles.validate_record(smiles_preprocessing)
+        if not feature_spec or feature_spec.get("name") != descriptor:
+            raise StrictHPOError("严格 HPO 缺少对应的特征列和角色定义")
+        molecular_identity = {
+            "smiles_binding": smiles.feature_binding(smiles_preprocessing, feature_spec["molecular_columns"]),
+            "component_columns": list(feature_spec["component_cols"]),
+            "ohe_options": feature_spec.get("ohe_options"),
+        }
     identity = {
         "purpose": purpose,
         **({"outer_fold": {"repeat": repeat, "fold": fold}} if purpose == "outer_fold" else {
@@ -116,6 +135,7 @@ def select_strict_outer_parameters(
         "training_labels": np.asarray(labels, dtype=float)[train].tolist(),
         "inner_folds": [item.audit() for item in inner],
         "preprocessing": {"grouping_strategy": grouping_strategy,
+                          **molecular_identity,
                           "group_keys": groups, "numeric_contract": numeric_contract,
                           "numeric_rows": (numeric_train.astype(object).where(pd.notna(numeric_train), None).to_dict(orient="records")
                                            if numeric_train is not None else None)},
@@ -132,10 +152,21 @@ def select_strict_outer_parameters(
                 "yonod_hpo_budget_sha256": Path(__file__).with_name("budget.py"),
                 "yonod_model_factory_sha256": Path(__file__).resolve().parents[1] / "model_factory.py",
                 "yonod_strict_executor_sha256": Path(__file__).resolve().parents[1] / "benchmark" / "executor.py",
+                "yonod_strict_ohe_sha256": Path(__file__).resolve().parents[1] / "benchmark" / "fold_preprocessors.py",
+                "yonod_ohe_sha256": Path(__file__).resolve().parents[1] / "descriptors" / "ohe.py",
             }),
         },
     }
     store = PersistentStudy(output_root, combination_name(descriptor, model), identity)
+    if published_final is not None:
+        if (purpose != "final_model" or published_final.get("purpose") != purpose
+                or published_final.get("study_id") != store.study_id
+                or published_final.get("study_dir") != store.root.relative_to(Path(output_root).resolve()).as_posix()
+                or not store.database_path.is_file()
+                or hashlib.sha256(store.manifest_path.read_bytes()).hexdigest() != published_final.get("study_manifest_sha256")
+                or hashlib.sha256(store.trials_path.read_bytes()).hexdigest() != published_final.get("study_trials_sha256")):
+            raise StrictHPOError("已发布的严格最终模型 study 与运行环境、训练输入或保存证据不一致")
+        return dict(published_final)
     try:
         with ActiveBudgetLedger(
             output_root, {"study_id": store.study_id}, selected_budget.get("study_timeout_s"),

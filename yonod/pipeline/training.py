@@ -31,7 +31,7 @@ import yaml
 from yonod.artifacts.contracts import artifact_content_identity
 from yonod.artifacts.reader import ArtifactReadError, FeatureArtifact, load_feature_artifact
 from yonod.config.contracts import resolve_config_path
-from yonod.config.loader import LoadedRunConfig, load_run_config
+from yonod.config.loader import ManifestDumper, LoadedRunConfig, load_run_config
 from yonod.config.output_layout import combination_name, create_task_layout, task_root
 from yonod.runtime_identity import (
     RuntimeIdentityError, artifact_descriptor, require_runtime_identity, runtime_identity,
@@ -45,14 +45,15 @@ from yonod.model_factory import (
     resolve_model_config,
     software_versions,
 )
-from yonod.provenance import feature_dataset_identity
+from yonod import smiles
+from yonod.provenance import feature_dataset_identity, ordinary_run_id
 from yonod.features.numeric_conditions import (
     NumericConditionsError, NumericConditionsTransformer, normalise_numeric_contract,
     numeric_input_identity, load_numeric_block,
 )
 
 
-TRAINING_SCHEMA_VERSION = "1.0"
+TRAINING_SCHEMA_VERSION = "2.0"
 
 
 class TrainingServiceError(ValueError):
@@ -82,6 +83,7 @@ class AllRunResult:
     feature_status_path: Path
     feature_status: str
     training_runs: tuple[TrainingRun, ...]
+    failed_features: tuple[str, ...] = ()
 
 
 FoldRunner = Callable[
@@ -111,7 +113,8 @@ def _atomic_yaml(path: Path, payload: Mapping[str, Any]) -> None:
     temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            yaml.safe_dump(dict(payload), handle, allow_unicode=True, sort_keys=False)
+            yaml.dump(dict(payload), handle, Dumper=ManifestDumper,
+                      allow_unicode=True, sort_keys=False)
         os.replace(temporary, path)
     finally:
         if temporary.exists():
@@ -143,32 +146,46 @@ def _as_string_ids(series: pd.Series, field: str) -> np.ndarray:
     return ids
 
 
-def _load_label_frame(loaded: LoadedRunConfig) -> tuple[pd.DataFrame, str, str, str]:
-    config = loaded.effective
-    dataset = config["dataset"]
-    path = resolve_config_path(loaded.path, dataset["path"])
-    if not path.is_file():
-        raise TrainingServiceError(f"train 数据集不存在：{path}")
-    try:
-        frame = pd.read_csv(path)
-    except Exception as exc:
-        raise TrainingServiceError(f"无法读取 train 数据集：{exc}") from exc
-    id_col = str(dataset["sample_id_col"])
-    label_col = str(dataset["column_roles"].get("label", ""))
-    if id_col not in frame.columns or label_col not in frame.columns:
-        raise TrainingServiceError("train 数据集缺少 sample_id_col 或标签列")
-    ids = _as_string_ids(frame[id_col], f"dataset.{id_col}")
-    frame = frame.copy()
-    frame["__yonod_sample_id__"] = ids
-    conditions = list(dataset["column_roles"].get("conditions", []) or [])
-    if conditions:
-        # pandas' default NA token inference would silently collapse strings
-        # such as "NA". Only YAML-declared missing tokens may be filled.
-        raw_numeric = pd.read_csv(path, usecols=[id_col, *conditions], keep_default_na=False)
-        if len(raw_numeric) != len(frame) or raw_numeric[id_col].astype(str).tolist() != ids.tolist():
-            raise TrainingServiceError("数值原始列的 sample_id/行序与训练数据不一致")
-        for column in conditions:
-            frame[column] = raw_numeric[column].tolist()
+def _load_label_frame(loaded: LoadedRunConfig, batch: smiles.SmilesBatch, artifact: FeatureArtifact):
+    from .features import _normalise_specs, validate_feature_input, _resolve_static_inputs, _feature_identity
+
+    dataset = loaded.effective["dataset"]
+    frame = batch.frame.copy()
+    id_col = dataset["sample_id_col"]
+    label_col = dataset["column_roles"]["label"]
+    if label_col not in frame:
+        raise TrainingServiceError(f"train 数据集缺少标签列 {label_col!r}")
+    frame["__yonod_sample_id__"] = _as_string_ids(frame[id_col], f"dataset.{id_col}")
+    meta = artifact.manifest.get("metadata") or {}
+    columns = meta.get("resolved_columns")
+    if not columns:
+        raise TrainingServiceError("特征包缺少实际输入列或预处理证据，请从 features 阶段重新生成")
+    validate_feature_input(artifact, batch, columns)
+    if artifact.manifest["lifecycle"] != "derived":
+        declared = loaded.effective.get("descriptors")
+        specs = _normalise_specs(loaded.effective if declared else {
+            "descriptors": [meta["feature_spec"]], "dataset": dataset,
+        })
+        spec = next((s for s in specs if s.id == artifact.manifest["feature_id"]), None)
+        if spec is None or spec.to_dict() != meta.get("feature_spec"):
+            raise TrainingServiceError("artifacts.input_manifest 的特征声明与训练配置不匹配")
+        if spec.lifecycle == "fold_transform":
+            expected, feature_roles = list(spec.columns), {}
+            molecular = [c for c in expected if c in batch.record["batch"]["columns"]]
+            transform = meta.get("fold_transform") or {}
+            if (molecular != meta.get("molecular_columns") or molecular != transform.get("molecular_columns")
+                    or transform.get("input_columns") != expected or transform.get("parameters") != dict(spec.params)):
+                raise TrainingServiceError("OHE 角色、原始列顺序或变换参数不一致")
+        else:
+            expected, feature_roles = _resolve_static_inputs(spec, dataset["column_roles"])
+            if feature_roles != meta.get("resolved_roles") or expected != meta.get("molecular_columns"):
+                raise TrainingServiceError("描述符的实际角色或输入列顺序不一致")
+        identity = _feature_identity(
+            spec, columns=expected, smiles_roles=feature_roles,
+            asset_identity=meta.get("chemical_vae_asset"), runtime=meta.get("runtime_identity"),
+        )
+        if columns != expected or identity != artifact.manifest["sources"]["feature_config_identity"]:
+            raise TrainingServiceError("特征配置、列顺序或运行时身份与训练输入不匹配")
     labels = pd.to_numeric(frame[label_col], errors="coerce")
     if labels.isna().any() or not np.isfinite(labels.to_numpy(dtype=float)).all():
         raise TrainingServiceError(f"标签列 {label_col!r} 包含不可解析、NaN 或 inf 值")
@@ -177,7 +194,7 @@ def _load_label_frame(loaded: LoadedRunConfig) -> tuple[pd.DataFrame, str, str, 
         feature_identity = feature_dataset_identity(
             frame,
             sample_id_col=id_col,
-            column_roles=dataset["column_roles"],
+            column_roles=dataset["column_roles"], source_columns=columns, smiles_preprocessing=batch.record,
         )
     except ValueError as exc:
         raise TrainingServiceError(str(exc)) from exc
@@ -664,24 +681,17 @@ def _run_identity(
     hpo_identity: Mapping[str, Any] | None = None,
     diagnostic_request: Mapping[str, Any] | None = None,
     config_path: Path | None = None,
+    smiles_preprocessing: Mapping[str, Any],
 ) -> str:
-    payload = {
-        "training_schema_version": TRAINING_SCHEMA_VERSION,
-        "feature_content_identity": artifact_content_identity(artifact.manifest),
-        "artifact_id": artifact.manifest["artifact_id"],
-        "model": model,
-        "model_config": model_config.as_audit_dict(),
-        "label_identity": label_identity,
-        "split_identity": split_identity,
-        "runtime_identity": runtime_identity(descriptors=[artifact_descriptor(artifact.manifest)], models=[model], hpo=hpo_identity is not None, config_path=config_path),
-    }
-    if numeric_identity is not None:
-        payload["numeric_identity"] = numeric_identity
-    if hpo_identity is not None:
-        payload["hpo"] = dict(hpo_identity)
-    if diagnostic_request is not None:
-        payload["diagnostic_request"] = dict(diagnostic_request)
-    return "train-" + _sha256_text(_canonical_json(payload))[:20]
+    return ordinary_run_id(
+        version=TRAINING_SCHEMA_VERSION, smiles_preprocessing=smiles_preprocessing,
+        feature_content_identity=artifact_content_identity(artifact.manifest),
+        artifact_id=artifact.manifest["artifact_id"], model=model, model_config=model_config.as_audit_dict(),
+        label_identity=label_identity, split_identity=split_identity, numeric_identity=numeric_identity,
+        hpo_identity=hpo_identity, diagnostic_request=diagnostic_request,
+        runtime=runtime_identity(descriptors=[artifact_descriptor(artifact.manifest)], models=[model],
+                                 hpo=hpo_identity is not None, config_path=config_path),
+    )
 
 
 def _label_identity(sample_ids: np.ndarray, labels: np.ndarray, dataset_identity: str, label_col: str) -> str:
@@ -693,7 +703,7 @@ def _label_identity(sample_ids: np.ndarray, labels: np.ndarray, dataset_identity
     }))
 
 
-def _existing_complete_run(run_dir: Path, expected_run_id: str) -> TrainingRun | None:
+def _existing_complete_run(run_dir: Path, expected_run_id: str, record: Mapping[str, Any]) -> TrainingRun | None:
     manifest_path = run_dir / "run_manifest.yaml"
     predictions_path = run_dir / "predictions.csv"
     metrics_path = run_dir / "fold_metrics.csv"
@@ -707,12 +717,17 @@ def _existing_complete_run(run_dir: Path, expected_run_id: str) -> TrainingRun |
         raise TrainingServiceError(f"已有训练目录不完整，拒绝错误恢复：{run_dir}")
     try:
         payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-        predictions = pd.read_csv(predictions_path)
+        predictions = pd.read_csv(predictions_path, dtype={"sample_id": str}, keep_default_na=False)
         metrics = pd.read_csv(metrics_path)
     except Exception as exc:
         raise TrainingServiceError(f"无法读取已有训练结果：{exc}") from exc
     if not isinstance(payload, Mapping) or payload.get("run_id") != expected_run_id:
         raise TrainingServiceError("已有训练目录的 run_id 与本次身份不一致，拒绝覆盖")
+    if (payload.get("schema_version") != TRAINING_SCHEMA_VERSION or payload.get("smiles_preprocessing") != record
+            or payload.get("source_config_sha256") != _sha256_file(source_config_path)
+            or payload.get("effective_config_sha256") != _sha256_file(effective_config_path)):
+        raise TrainingServiceError("已有训练配置、版本或 SMILES 记录与请求不一致")
+    smiles.verify_audit(record, run_dir.parents[1] / "feature" / "docs")
     hpo_payload = payload.get("hpo")
     if hpo_payload is not None:
         task_root_path = run_dir.parent.parent.resolve()
@@ -743,18 +758,45 @@ def _existing_complete_run(run_dir: Path, expected_run_id: str) -> TrainingRun |
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 raise TrainingServiceError("已有 HPO 折缺少可核验的持久 study") from exc
     required_prediction = {"sample_id", "y_true", "y_pred", "repeat", "fold"}
-    if predictions.empty or not required_prediction.issubset(predictions.columns) or metrics.empty:
+    if (predictions.empty or not required_prediction.issubset(predictions.columns) or metrics.empty or
+            len(metrics) != payload.get("n_folds") or
+            len(predictions) != payload.get("n_samples", 0) * payload["evaluation"]["n_repeats"] or
+            predictions["sample_id"].str.strip().eq("").any() or predictions.duplicated(["repeat", "sample_id"]).any() or
+            not np.isfinite(predictions[["y_pred", "y_true"]].to_numpy(dtype=float)).all()):
         raise TrainingServiceError("已有训练结果缺少完整预测或 fold 指标，拒绝恢复")
-    for name in payload.get("model_bundles") or []:
+    if not isinstance(payload.get("model_bundle_sha256"), dict) or not isinstance(payload.get("model_bundles"), list):
+        raise TrainingServiceError("新版训练结果缺少模型包清单或摘要")
+    if set(payload["model_bundle_sha256"]) != set(payload["model_bundles"]):
+        raise TrainingServiceError("模型包清单与摘要列表不一致")
+    if payload.get("model_bundles") and len(payload["model_bundles"]) != (
+        payload["n_folds"] + int(bool((hpo_payload or {}).get("final_model")))
+    ):
+        raise TrainingServiceError("模型包数与应有的折数不一致")
+    expected = {f"model_bundles/repeat-{int(r):02d}-fold-{int(f):02d}.yaml": (r, f)
+                for r, f in zip(metrics["repeat"], metrics["fold"])}
+    if (hpo_payload or {}).get("final_model"):
+        expected["model_bundles/final.yaml"] = (None, None)
+    if (payload["model_bundles"] or (run_dir / "model_bundles").exists()) and set(payload["model_bundles"]) != set(expected):
+        raise TrainingServiceError("模型包编号与应有的折不一致")
+    for name in payload["model_bundles"]:
         bundle_path = run_dir / str(name)
         if not bundle_path.is_file():
             raise TrainingServiceError(f"已有模型包缺失，拒绝复用：{bundle_path}")
         bundle_hashes = payload.get("model_bundle_sha256")
-        if hpo_payload is not None and (not isinstance(bundle_hashes, Mapping) or
-                                        _sha256_file(bundle_path) != bundle_hashes.get(str(name))):
-            raise TrainingServiceError(f"已有 HPO 模型包与运行 manifest 哈希不匹配：{bundle_path}")
+        if not isinstance(bundle_hashes, Mapping) or _sha256_file(bundle_path) != bundle_hashes.get(str(name)):
+            raise TrainingServiceError(f"已有模型包与运行 manifest 哈希不匹配：{bundle_path}")
         bundle = yaml.safe_load(bundle_path.read_text(encoding="utf-8"))
-        if not isinstance(bundle, Mapping) or bundle.get("run_id") != expected_run_id:
+        schema = "yonod_final_model_bundle/v2" if name.endswith("/final.yaml") else "yonod_model_bundle/v2"
+        if (not isinstance(bundle, Mapping) or bundle.get("run_id") != expected_run_id
+                or bundle.get("schema_version") != schema or bundle.get("smiles_preprocessing") != record
+                or (bundle.get("repeat"), bundle.get("fold")) != expected[name]
+                or bundle.get("model") != payload.get("model")
+                or bundle.get("feature_content_identity") != payload.get("feature_content_identity")
+                or bundle.get("molecular_columns") != payload.get("molecular_columns")
+                or bundle.get("descriptor_source_columns") != payload.get("feature_source_columns")
+                or bundle.get("numeric_contract") != payload.get("numeric_contract")
+                or bool(bundle.get("numeric_state_path")) != bool(payload.get("numeric_contract"))
+                or bool(bundle.get("ohe_state_path")) != (bundle.get("feature_lifecycle") == "fold_transform")):
             raise TrainingServiceError(f"已有模型包身份不一致，拒绝复用：{bundle_path}")
         model_path = run_dir / str(bundle.get("model_path", ""))
         if not model_path.is_file() or _sha256_file(model_path) != bundle.get("model_sha256"):
@@ -763,10 +805,15 @@ def _existing_complete_run(run_dir: Path, expected_run_id: str) -> TrainingRun |
             state_path = run_dir / str(bundle["numeric_state_path"])
             if not state_path.is_file() or _sha256_file(state_path) != bundle.get("numeric_state_sha256"):
                 raise TrainingServiceError(f"已有数值拟合状态缺失或篡改，拒绝复用：{state_path}")
-        if bundle.get("ohe_state_path") and (bundle.get("hpo") or bundle.get("purpose") == "final_model"):
+        if bundle.get("ohe_state_path"):
             metadata_path = run_dir / str(bundle["ohe_state_path"]) / "metadata.json"
             if not metadata_path.is_file() or _sha256_file(metadata_path) != bundle.get("ohe_state_metadata_sha256"):
                 raise TrainingServiceError(f"已有 OHE 状态元数据缺失或篡改，拒绝复用：{metadata_path}")
+            state_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+            state_path = metadata_path.parent / "state.joblib"
+            if (state_meta.get("state_file") != state_path.name or not state_path.is_file() or
+                    _sha256_file(state_path) != state_meta.get("state_sha256")):
+                raise TrainingServiceError(f"已有 OHE 拟合状态缺失或篡改，拒绝复用：{state_path}")
     return TrainingRun(
         run_id=expected_run_id,
         artifact_id=str(payload.get("artifact_id")),
@@ -918,6 +965,7 @@ def _run_one_artifact(
     artifact_path: Path,
     *,
     model: str,
+    batch: smiles.SmilesBatch,
     fold_runner: FoldRunner | None = None,
     task_budget: Any = None,
 ) -> TrainingRun:
@@ -933,7 +981,7 @@ def _run_one_artifact(
         )
     except RuntimeIdentityError as exc:
         raise TrainingServiceError(str(exc)) from exc
-    frame, _id_col, label_col, dataset_identity = _load_label_frame(loaded)
+    frame, _id_col, label_col, dataset_identity = _load_label_frame(loaded, batch, artifact)
     sample_ids, matrix, labels, aligned = _align_artifact_to_labels(artifact, frame, label_col, dataset_identity)
     evaluation = _evaluation_config(config)
     rows = _split_rows(sample_ids, evaluation)
@@ -986,7 +1034,7 @@ def _run_one_artifact(
         split_identity=split_identity, numeric_identity=numeric_identity,
         hpo_identity=hpo_declaration,
         diagnostic_request=diagnostic_request if "diagnostics" in (config.get("outputs") or {}) else None,
-        config_path=loaded.path,
+        config_path=loaded.path, smiles_preprocessing=batch.record,
     )
     result_root = _result_root(loaded, config)
     run_dir = result_root / "runs" / combination_name(str(artifact.manifest["feature_id"]), model)
@@ -994,7 +1042,7 @@ def _run_one_artifact(
         for sibling in run_dir.parent.iterdir():
             if sibling.name.casefold() == run_dir.name.casefold() and sibling.name != run_dir.name:
                 raise TrainingServiceError(f"组合目录名称存在大小写冲突：{sibling.name}")
-    existing = _existing_complete_run(run_dir, run_id)
+    existing = _existing_complete_run(run_dir, run_id, batch.record)
     if existing is not None:
         return existing
     run_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1063,7 +1111,9 @@ def _run_one_artifact(
                     raise TrainingServiceError("折级模型文件与模型审计哈希不匹配")
                 bundle_path = staging / "model_bundles" / f"repeat-{repeat:02d}-fold-{fold:02d}.yaml"
                 bundle = {
-                    "schema_version": "yonod_model_bundle/v1",
+                    "schema_version": "yonod_model_bundle/v2",
+                    "smiles_preprocessing": batch.record,
+                    "molecular_columns": artifact.manifest["metadata"]["molecular_columns"],
                     "run_id": run_id,
                     "model": model,
                     "repeat": repeat,
@@ -1211,7 +1261,7 @@ def _run_one_artifact(
                     artifact=artifact, config=config, aligned=aligned,
                     sample_ids=sample_ids, labels=labels, numeric_contract=numeric_contract,
                     model=model, run_id=run_id, staging=staging, search_audit=final_search,
-                    config_path=loaded.path,
+                    config_path=loaded.path, smiles_preprocessing=batch.record,
                 )
             model_bundles.append(final_info["bundle_path"])
         predictions = pd.DataFrame.from_records(prediction_records)
@@ -1230,6 +1280,16 @@ def _run_one_artifact(
             "kind": "yonod_training_run",
             "status": "complete",
             "run_id": run_id,
+            "smiles_preprocessing": batch.record,
+            "feature_source_columns": artifact.manifest["metadata"]["resolved_columns"],
+            "molecular_columns": artifact.manifest["metadata"]["molecular_columns"],
+            "structure_overlap": [
+                {"repeat": repeat, "fold": fold,
+                 **batch.overlap(sample_ids[train_idx], sample_ids[valid_idx],
+                                 artifact.manifest["metadata"]["resolved_columns"])}
+                for repeat, fold, train_idx, valid_idx in rows
+            ],
+            "excluded_sample_ids": artifact.sample_ids[~artifact.valid_mask].astype(str).tolist(),
             "artifact_id": artifact.manifest["artifact_id"],
             "feature_id": artifact.manifest["feature_id"],
             "feature_content_identity": artifact_content_identity(artifact.manifest),
@@ -1249,9 +1309,9 @@ def _run_one_artifact(
             "model_bundles": model_bundles,
             "diagnostics": {"schema_version": "yonod_fold_diagnostic/v1", "request": diagnostic_request,
                             "folds": diagnostic_records},
-            **({"model_bundle_sha256": {
+            "model_bundle_sha256": {
                 name: _sha256_file(staging / name) for name in model_bundles
-            }} if hpo_declaration is not None else {}),
+            },
             "source_config_filename": loaded.path.name,
             "source_config_sha256": _sha256_file(staging / "source_config.yaml"),
             "effective_config_sha256": _sha256_file(staging / "effective_config.yaml"),
@@ -1270,7 +1330,7 @@ def _run_one_artifact(
         _atomic_yaml(staging / "run_manifest.yaml", manifest)
         # Verify the published content in the staging directory before a
         # single atomic directory rename makes it a resumable result.
-        complete = _existing_complete_run(staging, run_id)
+        complete = _existing_complete_run(staging, run_id, batch.record)
         if complete is None:  # defensive, the files above must satisfy it
             raise TrainingServiceError("训练结果 staging 验证失败")
         if run_dir.exists():
@@ -1346,6 +1406,7 @@ def run_train(
     config_path: Path | str,
     *,
     input_manifests: Sequence[Path | str] | None = None,
+    batch: smiles.SmilesBatch | None = None,
     fold_runner: FoldRunner | None = None,
     task_budget: Any = None,
 ) -> tuple[TrainingRun, ...]:
@@ -1378,6 +1439,7 @@ def run_train(
                 raise TrainingServiceError("组合目录名称冲突；请为特征指定不同的 id（不区分大小写）")
             names.add(name)
     create_task_layout(_result_root(loaded, config))
+    batch = batch or smiles.read_training_batch(loaded, audit_dir=_result_root(loaded, config) / "feature" / "docs")
     from contextlib import nullcontext
     context = _task_budget_context(loaded, config) if task_budget is None else nullcontext(task_budget)
     results: list[TrainingRun] = []
@@ -1385,7 +1447,7 @@ def run_train(
         for path in paths:
             for model in config["models"]:
                 results.append(_run_one_artifact(
-                    loaded, path, model=str(model), fold_runner=fold_runner,
+                    loaded, path, model=str(model), batch=batch, fold_runner=fold_runner,
                     task_budget=active_budget,
                 ))
     return tuple(results)
@@ -1409,10 +1471,13 @@ def run_all(
     validate_training_model_parameters(loaded.effective)
     from .features import run_features
     with _task_budget_context(loaded, loaded.effective) as task_budget:
-        feature_result = run_features(config_path, feature_computer=feature_computer, allow_all=True)
+        batch = smiles.read_training_batch(loaded, audit_dir=_result_root(loaded, loaded.effective) / "feature" / "docs")
+        feature_result = run_features(config_path, feature_computer=feature_computer, allow_all=True, batch=batch)
         manifests = [item.manifest_path for item in feature_result.features if item.status in {"ready", "reused"} and item.manifest_path]
         if not manifests:
-            raise TrainingServiceError("所有特征候选均失败；不会开始任何模型训练")
-        runs = run_train(config_path, input_manifests=manifests, fold_runner=fold_runner,
+            reasons = " | ".join(f"{f.feature_id}: {f.reason}" for f in feature_result.features)
+            raise TrainingServiceError(f"所有特征候选均失败；不会开始任何模型训练。{reasons}")
+        runs = run_train(config_path, input_manifests=manifests, batch=batch, fold_runner=fold_runner,
                          task_budget=task_budget)
-    return AllRunResult(feature_result.status_manifest_path, feature_result.status, runs)
+    failures = tuple(f"{f.feature_id}: {f.reason}" for f in feature_result.features if f.status == "failed")
+    return AllRunResult(feature_result.status_manifest_path, feature_result.status, runs, failures)

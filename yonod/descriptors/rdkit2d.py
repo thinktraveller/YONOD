@@ -97,7 +97,7 @@ class RDKit2DDescriptor(BaseDescriptor):
         )
 
     def featurize(
-        self, smiles_list: List[str]
+        self, smiles_list: List[str], *, complete_input: bool = False
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute RDKit 2D descriptors for a batch of SMILES.
 
@@ -115,8 +115,8 @@ class RDKit2DDescriptor(BaseDescriptor):
             if not smi or not smi.strip():
                 continue
 
-            # Handle multi-component SMILES (take first component)
-            components = split_multi_smiles(smi)
+            # Historical models used only the first component.
+            components = [smi] if complete_input else split_multi_smiles(smi)
             smi_clean = components[0] if components else ""
             if not smi_clean or smi_clean == "(无)":
                 continue
@@ -128,9 +128,15 @@ class RDKit2DDescriptor(BaseDescriptor):
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    desc_values = self._calculator.CalcDescriptors(mol)
+                    if complete_input:
+                        # The legacy calculator substitutes numeric error sentinels.
+                        desc_values = [getattr(Descriptors, name)(mol) for name in self.descriptor_names]
+                    else:
+                        desc_values = self._calculator.CalcDescriptors(mol)
 
                 arr = np.array(desc_values, dtype=np.float32)
+                if complete_input and not np.isfinite(arr).all():
+                    continue
                 # Replace NaN and Inf with 0
                 arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 

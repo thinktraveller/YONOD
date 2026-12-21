@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
@@ -93,10 +94,26 @@ def validate_record(record: Any) -> None:
     if (not isinstance(batch, Mapping) or not isinstance(batch.get("statistics"), Mapping)
             or digest(batch) != record.get("batch_sha256")):
         raise ValueError("smiles_preprocessing 样本或审计记录不完整")
-    for field in ("source_sha256", "audit_sha256", "input_sha256", "raw_sha256"):
-        value = batch.get(field)
-        if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+    for field in ("source_sha256", "submitted_sha256", "audit_sha256", "input_sha256",
+                  "raw_sha256", "alignment_sha256", "mapping_sha256"):
+        if field == "mapping_sha256" and field in batch and batch[field] is None:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", str(batch.get(field))):
             raise ValueError(f"smiles_preprocessing.batch.{field} 缺失或无效")
+    columns = batch.get("columns")
+    declared = {column for group in rules["roles"].values() for column in group}
+    if (not isinstance(columns, Mapping) or not set(columns).issubset(declared)
+            or (batch.get("trace_origin") != "prediction_input" and set(columns) != declared)
+            or any(not re.fullmatch(r"[0-9a-f]{64}", str(value)) for value in columns.values())):
+        raise ValueError("smiles_preprocessing.batch.columns 与分子输入契约不符")
+    counts = batch["statistics"]
+    if (any(type(n) is not int or n < 0 for n in counts.values()) or not counts.get("rows")
+            or counts.get("cells") != counts["rows"] * len(columns)
+            or counts["cells"] != sum(n for k, n in counts.items() if k not in {"excluded", "rows", "cells"})):
+        raise ValueError("smiles_preprocessing.batch.statistics 统计不完整")
+    if (not batch.get("source_file") or not batch.get("encoding") or not batch.get("trace_origin")
+            or not batch.get("audit_file")):
+        raise ValueError("smiles_preprocessing 缺少原文追溯信息")
 
 
 def verify_audit(record: Mapping[str, Any], audit_dir: Path | str) -> None:
@@ -110,8 +127,12 @@ def verify_audit(record: Mapping[str, Any], audit_dir: Path | str) -> None:
         raise ValueError(f"分子输入审计缺失或 SHA-256 不匹配：{path}")
 
 
-def feature_binding(record: Mapping[str, Any]) -> dict[str, str]:
+def feature_binding(record: Mapping[str, Any], columns=None) -> dict[str, str]:
     """The same chemistry may be reused after a change to labels or numeric conditions."""
+    if columns is not None:
+        hashes = record["batch"]["columns"]
+        return {"rules_sha256": record["rules_sha256"],
+                "columns_sha256": digest([(c, hashes.get(c)) for c in columns])}
     return {"rules_sha256": record["rules_sha256"], **{
         key: record["batch"][key] for key in ("input_sha256", "raw_sha256", "alignment_sha256")
     }}

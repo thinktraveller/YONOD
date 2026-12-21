@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 import sys
-from typing import Any, List, Optional, Sequence, Tuple, Dict
+from typing import Any, List, Mapping, Optional, Sequence, Tuple, Dict
 
 import numpy as np
 import pandas as pd
@@ -112,6 +112,7 @@ def build_universal_features(
     descriptor_config: Optional[Dict[str, object]] = None,
     *,
     reject_invalid_components: bool = False,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
     """计算 SMILES 描述符矩阵与原始数值矩阵（支持三分类角色）。
 
@@ -142,6 +143,8 @@ def build_universal_features(
     if smiles_roles is None:
         smiles_roles = {'reactant': [], 'product': [], 'other': smiles_cols}
 
+    canonical = (smiles_preprocessing is not None
+                 and smiles_preprocessing["rules"]["mode"] == "canonical")
     descriptor = _get_descriptor(desc_name, descriptor_config)
     options = dict(descriptor_config or {})
     diagnostic_sink = options.get("_chemical_vae_diagnostic_sink")
@@ -149,6 +152,42 @@ def build_universal_features(
         raise ValueError("_chemical_vae_diagnostic_sink 必须是 list")
     n = len(df)
     invalid = np.zeros(n, dtype=bool) if reject_invalid_components else None
+
+    def encoding_error(index: int, column: str, reason: str) -> None:
+        info = df.attrs.get("smiles_origin", {})
+        identifier = info["ids"][index] if info else df.index[index]
+        line = info["lines"][index] if info else index + 2
+        original = info.get("columns", {}).get(column, column)
+        raise ValueError(
+            f"{info.get('path', '输入表')} CSV 第 {line} 行 ID {identifier!r} 列 {original!r} "
+            f"({column})：{desc_name} 编码失败，{reason}"
+        )
+
+    def encode(texts, column):
+        if canonical and desc_name.lower() == "rdkit2d":
+            from rdkit.Chem import Descriptors
+            missing = [key for key in descriptor.descriptor_names if not hasattr(Descriptors, key)]
+            if missing:
+                encoding_error(0, column, f"当前 RDKit 缺少 {', '.join(missing)}，不能生成完整 RDKit2D")
+        if canonical and desc_name.lower() == "molmetalm":
+            for i, text in enumerate(texts):
+                if len(text) > descriptor.max_length:
+                    encoding_error(i, column, f"长度超过 {descriptor.max_length}，拒绝截断")
+        if canonical and desc_name.lower() in ("maf", "rdkit2d"):
+            vectors, valid = descriptor.featurize(texts, complete_input=True)
+        else:
+            vectors, valid = descriptor.featurize(texts)
+        if canonical:
+            for i, text in enumerate(texts):
+                if text and (not valid[i] or not np.isfinite(vectors[i]).all()):
+                    diagnostics = getattr(descriptor, "last_diagnostics", None)
+                    reason = diagnostics[i].get("reason") if diagnostics else "无法完整编码输入"
+                    encoding_error(i, column, reason)
+        return vectors, valid
+
+    def require_rows(mask: np.ndarray) -> None:
+        if canonical and not mask.all():
+            encoding_error(int(np.flatnonzero(~mask)[0]), ", ".join(smiles_cols), "缺少所需组分或反应侧")
 
     def record_invalid(values: Sequence[Any], mask: np.ndarray) -> None:
         if invalid is not None:
@@ -172,6 +211,8 @@ def build_universal_features(
         if profile not in {"standard", "vjethbkm"}:
             raise ValueError("mfp.profile 仅支持 standard 或 vjethbkm")
         if profile == "vjethbkm":
+            if canonical:
+                raise ValueError("mfp.profile=vjethbkm 需要原始输入，与 canonical 冲突")
             algorithm = str(options.get("algorithm", "morgan_count"))
             if algorithm != "morgan_count":
                 raise ValueError("论文式 mfp.algorithm 必须为 'morgan_count'")
@@ -217,7 +258,7 @@ def build_universal_features(
             )
 
         # 构建反应 SMARTS
-        from ..descriptors.drfp_desc import build_reaction_smarts_from_df, DRFPDescriptor
+        from ..descriptors.drfp_desc import build_reaction_smarts_from_df
         smiles_series = build_reaction_smarts_from_df(
             df,
             reactant_cols=smiles_roles['reactant'],
@@ -226,8 +267,8 @@ def build_universal_features(
         smiles_list = smiles_series.tolist()
 
         # 计算 DRFP
-        desc = DRFPDescriptor()
-        features_full, mask = desc.featurize(smiles_list)
+        features_full, mask = encode(smiles_list, ", ".join(cols_to_use))
+        require_rows(mask)
         X_smiles = features_full[mask]
         row_mask = mask
 
@@ -256,6 +297,8 @@ def build_universal_features(
     # --- SMILES 规范化辅助函数 ---
     def _norm(s: str) -> str:
         """规范化为 RDKit 标准点分隔形式（'.'）"""
+        if canonical:
+            return s
         s = s.replace(",", ".").replace("*", ".").replace("~", ".")
         s = re.sub(r'\.{2,}', '.', s)
         return s.strip('.')
@@ -281,7 +324,7 @@ def build_universal_features(
             combined_smiles.append(".".join(parts) if parts else "")
 
         # 一次性调用描述符
-        X_smiles_full, row_mask = descriptor.featurize(combined_smiles)
+        X_smiles_full, row_mask = encode(combined_smiles, ", ".join(cols_to_use))
         if invalid is not None:
             row_mask &= ~invalid
         X_smiles = X_smiles_full[row_mask]
@@ -303,7 +346,7 @@ def build_universal_features(
                     _norm(s) if isinstance(s, str) else ""
                     for s in df[col].fillna("").tolist()
                 ]
-            feats, mask = descriptor.featurize(smiles_list)
+            feats, mask = encode(smiles_list, col)
             record_invalid(raw_values, mask)
             if desc_name.lower() == "chemical_vae" and diagnostic_sink is not None:
                 records = getattr(descriptor, "last_diagnostics", None)
@@ -333,6 +376,7 @@ def build_universal_features(
             row_mask &= ~invalid
         X_smiles = X_smiles_full[row_mask]
 
+    require_rows(row_mask)
     # --- 数值辅助列 ---
     X_numeric: Optional[np.ndarray] = None
     if numeric_cols:

@@ -34,6 +34,7 @@ def fit_final_model(
     *, artifact: FeatureArtifact, config: Mapping[str, Any], aligned: pd.DataFrame,
     sample_ids: np.ndarray, labels: np.ndarray, numeric_contract: Mapping[str, Any],
     model: str, run_id: str, staging: Path, search_audit: Mapping[str, Any],
+    smiles_preprocessing: Mapping[str, Any],
     config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Save one separate final bundle; never reuse a CV fold's state or model."""
@@ -94,7 +95,9 @@ def fit_final_model(
     joblib.dump(estimator, model_path, compress=3)
     bundle_path = staging / "model_bundles" / "final.yaml"
     bundle = {
-        "schema_version": "yonod_final_model_bundle/v1",
+        "schema_version": "yonod_final_model_bundle/v2",
+        "smiles_preprocessing": dict(smiles_preprocessing),
+        "molecular_columns": artifact.manifest["metadata"]["molecular_columns"],
         "purpose": "final_model", "run_id": run_id, "model": model,
         "model_path": model_path.relative_to(staging).as_posix(),
         "model_sha256": _sha256_file(model_path),
@@ -135,6 +138,7 @@ def fit_strict_final_model(
     feature_matrix: np.ndarray | None, numeric_frame: pd.DataFrame | None,
     numeric_contract: Mapping[str, Any], model: str,
     search_audit: Mapping[str, Any],
+    smiles_preprocessing: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Atomically publish one strict final model from the full development set."""
     if search_audit.get("purpose") != "final_model":
@@ -142,6 +146,8 @@ def fit_strict_final_model(
     root = Path(contract.run_dir).resolve()
     descriptor = str(feature_set["name"])
     destination = root / "final_models" / f"{descriptor}__{model}"
+    ids = frame[contract.config.sample_id_col].astype(str).to_numpy()
+    training_hash = _sha256_text(_canonical_json(ids.tolist()))
     if destination.exists():
         bundle_path = destination / "bundle.json"
         try:
@@ -149,15 +155,42 @@ def fit_strict_final_model(
             model_path = root / bundle["model_path"]
         except (OSError, ValueError, KeyError) as exc:
             raise FinalModelError("已有 strict 最终模型目录不完整，拒绝覆盖") from exc
-        if (bundle.get("schema_version") != "yonod_strict_final_model_bundle/v1" or
-            bundle.get("run_id") != contract.run_id or
+        if (bundle.get("schema_version") != "yonod_strict_final_model_bundle/v2" or
+            bundle.get("smiles_preprocessing") != smiles_preprocessing or
+            bundle.get("run_id") != contract.run_id or bundle.get("config_hash") != contract.config_hash or
+            bundle.get("purpose") != "final_model" or bundle.get("model") != model or
+            bundle.get("descriptor") != descriptor or bundle.get("feature_spec") != feature_set or
+            bundle.get("dataset_roles") != contract.config.raw.get("dataset_roles") or
+            bundle.get("sample_id_col") != contract.config.sample_id_col or
+            bundle.get("train_sample_ids_sha256") != training_hash or bundle.get("n_development_rows") != len(ids) or
+            model_path != destination / "model.joblib" or
+            bool(bundle.get("ohe_state_path")) != (feature_set["kind"] == "fold_transform") or
+            bool(bundle.get("numeric_state_path")) != (numeric_frame is not None) or
+            bundle.get("numeric_contract") != (numeric_contract if numeric_frame is not None else None) or
             bundle.get("hpo", {}).get("study_id") != search_audit["study_id"] or
             not model_path.is_file() or _sha256_file(model_path) != bundle.get("model_sha256")):
             raise FinalModelError("已有 strict 最终模型身份或哈希不匹配")
+        if bundle.get("numeric_state_path"):
+            state_path = root / bundle["numeric_state_path"]
+            if (state_path != destination / "numeric.json" or not state_path.is_file() or
+                    _sha256_file(state_path) != bundle.get("numeric_state_sha256")):
+                raise FinalModelError("已有 strict 最终数值状态哈希不匹配")
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state.get("contract") != numeric_contract or state.get("fit_sample_ids_sha256") != "sha256:" + training_hash:
+                raise FinalModelError("已有 strict 最终数值状态与训练样本或单位不匹配")
         if bundle.get("ohe_state_path"):
             metadata_path = root / bundle["ohe_state_path"] / "metadata.json"
             if not metadata_path.is_file() or _sha256_file(metadata_path) != bundle.get("ohe_state_metadata_sha256"):
                 raise FinalModelError("已有 strict 最终 OHE 状态元数据哈希不匹配")
+            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+            state_path = destination / "transform" / "state.joblib"
+            if (meta.get("columns") != feature_set["component_cols"] or
+                    meta.get("molecular_columns") != feature_set["molecular_columns"] or
+                    meta.get("train_sample_ids_hash") != training_hash or
+                    meta.get("context") != {"run_id": contract.run_id, "purpose": "final_model"} or
+                    metadata_path.parent != state_path.parent or meta.get("state_file") != state_path.name or
+                    not state_path.is_file() or _sha256_file(state_path) != meta.get("state_sha256")):
+                raise FinalModelError("已有 strict 最终 OHE 状态或训练样本不匹配")
         require_runtime_identity(bundle.get("runtime_identity"), runtime_identity(descriptors=[feature_set], models=[model], config_path=contract.config.source_path))
         return {
             "purpose": "final_model", "study": dict(search_audit),
@@ -170,14 +203,13 @@ def fit_strict_final_model(
     staging = destination.parent / f".{destination.name}.tmp-{uuid.uuid4().hex}"
     staging.mkdir(parents=True, exist_ok=False)
     try:
-        ids = frame[contract.config.sample_id_col].astype(str).to_numpy()
         labels = frame[contract.config.label_col].astype(float).to_numpy()
         if not len(ids) or len(set(ids.tolist())) != len(ids) or not np.isfinite(labels).all():
             raise FinalModelError("strict 最终开发人口 ID 或标签无效")
         ohe_path = None
         if feature_set["kind"] == "fold_transform":
             columns = list(feature_set["component_cols"])
-            ohe = ReactionComponentOHE(columns)
+            ohe = ReactionComponentOHE.from_spec(feature_set)
             ohe.fit(frame.loc[:, columns], sample_ids=ids)
             matrix = np.asarray(ohe.transform(frame.loc[:, columns], partition="train"), dtype=float)
             ohe_path = staging / "transform"
@@ -207,7 +239,8 @@ def fit_strict_final_model(
         model_path = staging / "model.joblib"
         joblib.dump(estimator, model_path, compress=3)
         bundle = {
-            "schema_version": "yonod_strict_final_model_bundle/v1",
+            "schema_version": "yonod_strict_final_model_bundle/v2",
+            "smiles_preprocessing": dict(smiles_preprocessing),
             "purpose": "final_model", "run_id": contract.run_id,
             "config_hash": contract.config_hash,
             "descriptor": descriptor, "model": model,
@@ -222,7 +255,7 @@ def fit_strict_final_model(
             "numeric_contract": dict(numeric_contract) if numeric_path else None,
             "numeric_state_path": (destination / "numeric.json").relative_to(root).as_posix() if numeric_path else None,
             "numeric_state_sha256": _sha256_file(numeric_path) if numeric_path else None,
-            "train_sample_ids_sha256": _sha256_text(_canonical_json(ids.tolist())),
+            "train_sample_ids_sha256": training_hash,
             "n_development_rows": len(ids), "train_time_s": float(train_time),
             "development_population_id": contract.config.raw["hpo"]["final_model"]["development_population_id"],
             "hpo": dict(search_audit),

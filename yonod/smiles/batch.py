@@ -169,6 +169,8 @@ def prepare_smiles(
         "mapping_sha256": mapping["mapping_sha256"] if mapping else None,
         "raw_sha256": digest([ids, raw_columns]), "input_sha256": digest([ids, values]),
         "alignment_sha256": digest([id_col, ids, lines, columns, alignments]),
+        "columns": {col: digest([id_col, ids, alignments[col], raw_columns[col], values[col]])
+                    for col in columns},
         "audit_file": audit_name, "audit_sha256": hashlib.sha256(audit).hexdigest(),
         "statistics": dict(stats),
     }
@@ -192,7 +194,8 @@ def read_training_batch(loaded, *, audit_dir: Path | None = None) -> SmilesBatch
     from .source import load_mapping, read_source
 
     dataset = loaded.effective["dataset"]
-    source = read_source(resolve_config_path(loaded.path, dataset["path"]))
+    source = read_source(resolve_config_path(loaded.path, dataset["path"]),
+                         skip_blank=loaded.smiles_policy["mode"] == "legacy")
     id_col = dataset["sample_id_col"]
     roles = dataset["column_roles"]
     if id_col not in source.frame:

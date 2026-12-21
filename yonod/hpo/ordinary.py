@@ -116,6 +116,7 @@ def select_outer_parameters(
             "development_population_id": hpo["final_model"]["development_population_id"]
         }),
         "feature_identity": artifact_content_identity(artifact.manifest),
+        "smiles_rules_sha256": (artifact.manifest.get("smiles_preprocessing") or {}).get("rules_sha256"),
         "training_ids": ids.tolist(),
         "training_labels": y.tolist(),
         "inner_folds": [item.audit() for item in inner],

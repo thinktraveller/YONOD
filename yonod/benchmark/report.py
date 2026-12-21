@@ -23,6 +23,7 @@ from .metrics import (
     write_dimension_time_summaries,
 )
 from .layout import BenchmarkOutputLayout, resolve_benchmark_output_layout
+from .molecular_report import molecular_report
 from yonod.universal.report import _b64_png, _configure_chinese_matplotlib, _markdown_hpo, _section_hpo
 from yonod.universal.report_text import (
     chart_time_unit, evaluation_rows, format_duration, metric_explanation_html,
@@ -871,6 +872,18 @@ def generate_benchmark_report(run_dir: Path | str) -> BenchmarkReportResult:
     root = Path(run_dir)
     layout = resolve_benchmark_output_layout(root)
     run_manifest = _read_json(layout.manifests / "run_manifest.json")
+    if run_manifest.get("schema_version") == 3:
+        from .. import smiles
+
+        record = run_manifest.get("smiles_preprocessing")
+        config = run_manifest.get("benchmark_config", {})
+        if (not record or record != config.get("smiles_preprocessing")
+                or smiles.digest(config) != run_manifest.get("config_hash")
+                or smiles.digest(record.get("batch")) != record.get("batch_sha256")
+                or smiles.digest(record.get("rules")) != record.get("rules_sha256")):
+            raise BenchmarkReportError("严格运行清单的分子输入证据不完整或与配置摘要不一致")
+        smiles.verify_audit(record, layout.descriptors / "docs")
+    molecular_html, molecular_markdown = molecular_report(run_manifest)
     split_manifest = pd.read_parquet(layout.manifests / "split_manifest.parquet")
     tables = _load_tables(layout)
     tables.update(_load_or_rebuild_time_summaries(layout, tables))
@@ -977,10 +990,10 @@ def generate_benchmark_report(run_dir: Path | str) -> BenchmarkReportResult:
         ),
         descriptors=section(
             "描述符预计算状态",
-            "<p>建模任务只读取 <code>descriptors/*.npz</code>；失败描述符的模型任务被隔离跳过。</p>"
+            "<p>静态描述符使用特征缓存。OHE 在各自训练折内拟合。描述符计算失败会跳过对应的模型任务。</p>"
             + _table_html(descriptor_status),
         ),
-        split=section("切分审计", _table_html(split_audit)),
+        split=section("切分审计", _table_html(split_audit) + molecular_html),
         protocol_guard=section(
             "模型协议与严格排名守卫",
             "<p>strict benchmark 的比较/排名只纳入 <code>evaluation_protocol=manifest_outer_cv</code> 且 expected/valid fold 完整的组合；旧 <code>autogluon_internal_holdout</code> 只展示并明确排除。</p>"
@@ -1005,15 +1018,16 @@ def generate_benchmark_report(run_dir: Path | str) -> BenchmarkReportResult:
     )
     markdown = [
         "# YONOD 严谨模型比较报告", "", "生成时间：`{0}`  ".format(now), "run_id：`{0}`".format(run_id),
-        "", "> 本报告只读取 `{0}/`、`{1}/`、`{2}/` 和 `{3}/`，不重新训练模型。".format(
+        "", "> 本报告使用已保存的分子审计与 `{0}/`、`{1}/`、`{2}/` 和 `{3}/` 中的结果，不重新训练模型。".format(
             *(layout.artifact_reference(name) for name in ("manifests", "predictions", "folds", "metrics"))
         ), "",
         "## 实验可追溯性", "", _table_markdown(traceability), "",
         "## 评估方法", "", _table_markdown(evaluation_table), "", "## 论文协议对齐状态", "",
         "此处记录特征、切分与随机种子的运行证据；流程对齐不等同于论文数值复现，仍需核对数据和软件版本。", "",
         _table_markdown(protocol_alignment), "", "## 切分审计", "", _table_markdown(split_audit),
+        "", molecular_markdown,
         "", "## 描述符预计算状态", "",
-        "建模任务只读取 `descriptors/*.npz`；失败描述符的模型任务被隔离跳过。", "",
+        "静态描述符使用特征缓存。OHE 在各自训练折内拟合。描述符计算失败会跳过对应的模型任务。", "",
         _table_markdown(descriptor_status),
         "", "## 模型协议与严格排名守卫", "",
         "strict benchmark 的比较/排名只纳入 `evaluation_protocol=manifest_outer_cv` 且 expected/valid fold 完整的组合；旧 `autogluon_internal_holdout` 只展示并明确排除。", "",

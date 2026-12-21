@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from yonod import smiles
 from yonod.benchmark import (
     BenchmarkConfig,
     TaskSpec,
@@ -31,7 +32,9 @@ from yonod.benchmark import (
     write_metric_tables,
     write_run_manifest,
 )
+from yonod.benchmark.fold_integrity import verify_fold
 from yonod.benchmark.layout import resolve_benchmark_output_layout
+from yonod.benchmark.molecular_inputs import descriptor_roles, fold_overlaps, record_failed_input
 from yonod.splits import create_split_manifest, load_external_split_manifest, write_split_manifest
 from yonod.universal.feature_builder import build_universal_features
 from yonod.universal.descriptor_artifact import (
@@ -69,7 +72,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _prepare_feature_artifacts(config: BenchmarkConfig, frame, run_dir: Path):
+def _prepare_feature_artifacts(config: BenchmarkConfig, frame, run_dir: Path, *, smiles_preprocessing=None):
     """Precompute only global descriptors; defer fold transformers to execution."""
     layout = resolve_benchmark_output_layout(run_dir)
     sample_ids = frame[config.sample_id_col].astype(str).tolist()
@@ -109,12 +112,15 @@ def _prepare_feature_artifacts(config: BenchmarkConfig, frame, run_dir: Path):
             continue
         artifact_path = descriptor_artifact_path(layout.descriptors, descriptor)
         try:
+            roles = descriptor_roles(getattr(config, "raw", {}).get("dataset_roles", {}), component_cols)
             preparation = prepare_descriptor_artifact(
                 layout.descriptors,
                 descriptor=algorithm,
                 feature_id=descriptor,
                 smiles_cols=component_cols,
-                df=frame,
+                smiles_roles=roles,
+                smiles_preprocessing=smiles_preprocessing,
+                df=frame.loc[:, component_cols],
                 sample_ids=sample_ids,
                 sample_id_name=config.sample_id_col,
                 compute=build_universal_features,
@@ -127,6 +133,7 @@ def _prepare_feature_artifacts(config: BenchmarkConfig, frame, run_dir: Path):
                 preparation.path,
                 expected_descriptor_config=preparation.descriptor_config,
                 expected_dataset_fingerprint=preparation.dataset_fingerprint,
+                expected_sample_ids=frame[config.sample_id_col].astype(str).to_numpy(),
             )
             if not artifact.valid_mask.all():
                 raise RuntimeError(
@@ -211,13 +218,33 @@ def run_benchmark(
     if hpo.get("enabled"):
         from yonod.hpo.contracts import require_search_engine
         require_search_engine()
+    _require_parquet_engine()
+    try:
+        contract = create_benchmark_contract(config)
+    except smiles.SmilesInputError as exc:
+        record_failed_input(config.outputs_root, exc.batch)
+        raise
+    _reject_incompatible_numeric_folds(config)
+    split_manifest = _checked_split(contract)
+    contract.manifest["smiles_overlap"] = fold_overlaps(contract, split_manifest)
+    layout = resolve_benchmark_output_layout(contract.run_dir)
+    has_state = (layout.state / "tasks.sqlite").is_file()
+    if not has_state and (any(layout.folds.glob("*.json")) or any(layout.predictions.glob("*.parquet"))):
+        raise RuntimeError("已有严格折缺少 SQLite 任务记录，拒绝补写清单")
+    if has_state and not all(
+        (layout.manifests / name).is_file() for name in ("run_manifest.json", "split_manifest.parquet")
+    ):
+        raise RuntimeError("严格断点缺少运行清单或切分清单，拒绝重新生成")
+    write_run_manifest(contract)
+    write_split_manifest(contract, split_manifest)
     from contextlib import nullcontext
     from yonod.hpo.budget import ActiveBudgetLedger
     budget_context = (
         ActiveBudgetLedger(
             config.outputs_root, {
                 "hpo": hpo,
-                "dataset_sha256": _sha256_file(config.dataset_path),
+                "dataset_sha256": contract.dataset_sha256,
+                "config_hash": contract.config_hash,
             },
             hpo["budget"]["task_timeout_s"],
         ) if hpo.get("enabled") and hpo.get("budget", {}).get("task_timeout_s") is not None
@@ -225,21 +252,14 @@ def run_benchmark(
     )
     with budget_context as task_budget:
         return _run_benchmark_impl(
-            config, rerun_failed=rerun_failed, task_keys=task_keys,
+            contract, split_manifest, rerun_failed=rerun_failed, task_keys=task_keys,
             stale_seconds=stale_seconds, bootstrap_n=bootstrap_n,
             task_budget=task_budget,
         )
 
 
-def _run_benchmark_impl(
-    config: BenchmarkConfig, *, rerun_failed: bool,
-    task_keys: list[str] | None, stale_seconds: float,
-    bootstrap_n: int, task_budget: Any,
-) -> int:
-    _require_parquet_engine()
-    contract = create_benchmark_contract(config)
-    _reject_incompatible_numeric_folds(config)
-    write_run_manifest(contract)
+def _checked_split(contract) -> pd.DataFrame:
+    config = contract.config
     if config.split_manifest_path is None:
         split_manifest = create_split_manifest(contract)
         print("[split] generated a new manifest from the declared grouping strategy")
@@ -253,19 +273,78 @@ def _run_benchmark_impl(
             n_repeats=int(config.cv["n_repeats"]),
             run_id=contract.run_id,
         )
+        if _sha256_file(config.split_manifest_path) != contract.manifest["external_split_manifest"]["sha256"]:
+            raise RuntimeError("固定 split manifest 在读取过程中发生变化")
+        if config.grouping["strategy"] == "precomputed_column":
+            # Imported group labels may have a protocol prefix or be opaque
+            # aliases. Check the membership relation, not their spelling.
+            from yonod.splits.grouping import build_group_ids
+
+            groups = build_group_ids(frame_for_split, config.sample_id_col, config.grouping, config.smiles_cols)
+            by_sample = split_manifest.drop_duplicates("sample_id").set_index("sample_id")["group_id"]
+            pairs = pd.DataFrame({
+                "declared": groups, "fixed": frame_for_split[config.sample_id_col].map(by_sample),
+            }).drop_duplicates()
+            if pairs["fixed"].isna().any() or pairs["declared"].duplicated().any() or pairs["fixed"].duplicated().any():
+                raise ValueError("固定 split manifest 的组成员与 precomputed_column 原始组键不一致")
         print("[split] imported and revalidated external manifest: {0}".format(config.split_manifest_path))
-    write_split_manifest(contract, split_manifest)
+    return split_manifest
+
+
+def _published_finals(root: Path, expected) -> dict[str, dict[str, Any]]:
+    """Check completed combinations before any search, fit or rewrite of final_status."""
+    path = root / "final_models" / "final_status.json"
+    if not path.is_file():
+        return {}
+    status = json.loads(path.read_text(encoding="utf-8"))
+    if status.get("schema") != "yonod-strict-final-status/v1" or status.get("expected") != len(expected):
+        raise ValueError("严格最终模型状态版本或数量不一致")
+    names = {f"{descriptor}__{model}" for descriptor, model in expected}
+    completed = {}
+    for item in status["completed"]:
+        name = item["combination"]
+        if name not in names or name in completed:
+            raise ValueError("严格最终模型组合重复或未声明")
+        bundle_path = root / "final_models" / name / "bundle.json"
+        if (item["bundle_path"] != bundle_path.relative_to(root).as_posix()
+                or not bundle_path.is_file() or item["bundle_sha256"] != _sha256_file(bundle_path)):
+            raise ValueError(f"严格最终模型包丢失或与已发布记录不一致：{name}")
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        if item.get("study") != bundle.get("hpo") or item.get("model_sha256") != bundle.get("model_sha256"):
+            raise ValueError(f"严格最终模型的 study 或估计器摘要不一致：{name}")
+        completed[name] = item
+    return completed
+
+
+def _run_benchmark_impl(
+    contract, split_manifest: pd.DataFrame, *, rerun_failed: bool,
+    task_keys: list[str] | None, stale_seconds: float,
+    bootstrap_n: int, task_budget: Any,
+) -> int:
+    config = contract.config
     split_id = str(split_manifest["split_id"].iloc[0])
     specs = [
         TaskSpec(contract.run_id, contract.config_hash, split_id, descriptor, model, repeat, fold)
         for descriptor, model in itertools.product(config.descriptors, config.models)
         for repeat, fold in split_manifest[["repeat", "fold"]].drop_duplicates().itertuples(index=False, name=None)
     ]
-    state = TaskStateStore(
-        resolve_benchmark_output_layout(contract.run_dir).state / "tasks.sqlite"
-    )
-    state.sync_tasks(specs)
-    requeued = state.audit_succeeded_outputs()
+    layout = resolve_benchmark_output_layout(contract.run_dir)
+    db = layout.state / "tasks.sqlite"
+    present = {path.stem for path in layout.folds.glob("*.json")}
+    present.update(path.stem for path in layout.predictions.glob("*.parquet"))
+    if present - {spec.output_stem for spec in specs}:
+        raise RuntimeError("已有严格折不属于本次计划，拒绝恢复")
+    state = TaskStateStore(db)
+    if present and not state.summary()["total"]:
+        raise RuntimeError("SQLite 中缺少已有严格折的任务记录")
+    state.sync_tasks(specs, exact=True)
+    grouped = split_manifest.groupby(["repeat", "fold"], sort=False)
+
+    def validate_saved(spec, record):
+        part = grouped.get_group((spec.repeat, spec.fold))
+        verify_fold(contract, spec, part, sqlite_record=record)
+
+    requeued = state.audit_succeeded_outputs(validate=validate_saved)
     interrupted = state.recover_stale_running(stale_seconds)
     print("[plan] run_id={0} theoretical_tasks={1} requeued={2} interrupted={3}".format(contract.run_id, len(specs), requeued, interrupted))
 
@@ -278,8 +357,13 @@ def _run_benchmark_impl(
         if numeric_contract["columns"] else None
     )
     model_params: Dict[str, Dict[str, Any]] = dict(config.legacy_model_kwargs)
-    feature_cache, descriptor_failures = _prepare_feature_artifacts(config, frame, contract.run_dir)
+    feature_cache, descriptor_failures = _prepare_feature_artifacts(
+        config, frame, contract.run_dir, smiles_preprocessing=contract.smiles_batch.record,
+    )
     feature_sets = {str(item["name"]): item for item in config.feature_sets}
+    # A failed retry must not immediately reclaim itself in the same launch.
+    if rerun_failed and task_keys is None:
+        task_keys = [spec.task_key for spec in specs]
     while True:
         if task_budget is not None and task_budget.remaining_s() <= 0:
             print("[hpo] task_timeout_s 已耗尽，剩余外层任务保持 pending", flush=True)
@@ -287,6 +371,8 @@ def _run_benchmark_impl(
         claimed = state.claim_next(rerun_failed=rerun_failed, task_keys=task_keys)
         if claimed is None:
             break
+        if rerun_failed:
+            task_keys = [key for key in task_keys if key != claimed.spec.task_key]
         try:
             if claimed.spec.descriptor in descriptor_failures:
                 raise RuntimeError(
@@ -307,7 +393,7 @@ def _run_benchmark_impl(
                     )
                 from yonod.benchmark.fold_preprocessors import ReactionComponentOHE
                 component_frame = frame.loc[:, list(feature_set["component_cols"])].copy()
-                fold_transformer = ReactionComponentOHE(feature_set["component_cols"])
+                fold_transformer = ReactionComponentOHE.from_spec(feature_set)
             result = execute_fold(
                 contract, split_manifest, sample_ids, X_smiles, labels,
                 claimed.spec.descriptor, claimed.spec.model, claimed.spec.repeat, claimed.spec.fold,
@@ -345,9 +431,10 @@ def _run_benchmark_impl(
         from yonod.hpo.strict import select_strict_outer_parameters
 
         expected = [(descriptor, model) for descriptor, model in itertools.product(config.descriptors, hpo["models"])]
+        published = _published_finals(contract.run_dir, expected)
         final_status = {"schema": "yonod-strict-final-status/v1", "expected": len(expected),
                         "completed": [], "failed": [], "pending": []}
-        if any(state.summary()[key] for key in ("pending", "running", "failed", "interrupted")):
+        if descriptor_failures or state.summary()["succeeded"] != len(specs):
             final_status["pending"] = [f"{descriptor}__{model}" for descriptor, model in expected]
         else:
             for descriptor, model in expected:
@@ -358,7 +445,7 @@ def _run_benchmark_impl(
                                      if feature_set["kind"] == "fold_transform" else None)
                 if categorical_frame is not None:
                     from yonod.benchmark.fold_preprocessors import ReactionComponentOHE
-                    ohe_factory = lambda columns=list(feature_set["component_cols"]): ReactionComponentOHE(columns)
+                    ohe_factory = lambda spec=feature_set: ReactionComponentOHE.from_spec(spec)
                 else:
                     ohe_factory = None
                 final_timeout = hpo["final_model"]["budget"].get("task_timeout_s")
@@ -385,8 +472,10 @@ def _run_benchmark_impl(
                             categorical_frame=categorical_frame, ohe_factory=ohe_factory,
                             numeric_frame=numeric_frame,
                             numeric_contract=numeric_contract if numeric_frame is not None else None,
-                            source_frame=frame, task_budget=task_budget,
+                            smiles_preprocessing=contract.smiles_batch.record, feature_spec=feature_set,
+                            task_budget=task_budget,
                             final_budget=final_budget, purpose="final_model",
+                            published_final=published.get(combination, {}).get("study"),
                         )
                         if task_budget is not None:
                             task_budget.require_start("严格完整开发集最终重训")
@@ -397,6 +486,7 @@ def _run_benchmark_impl(
                             feature_matrix=feature_matrix, numeric_frame=numeric_frame,
                             numeric_contract=numeric_contract, model=model,
                             search_audit=selected,
+                            smiles_preprocessing=contract.smiles_batch.record,
                         )
                     final_status["completed"].append({"combination": combination, **final_info})
                     print("[hpo] final_model complete", combination, flush=True)
@@ -411,6 +501,8 @@ def _run_benchmark_impl(
                     )
                     break
                 except Exception as exc:
+                    if combination in published:
+                        raise RuntimeError(f"已有严格最终模型无法验证，保留原状态：{combination}，{exc}") from exc
                     final_status["failed"].append({"combination": combination,
                                                    "reason": f"{type(exc).__name__}: {exc}"})
                     print(f"[hpo] final_model failed {combination}: {exc}", file=sys.stderr)
@@ -435,7 +527,7 @@ def _run_benchmark_impl(
     counts = state.summary()
     print("[state]", counts)
     print("[report]", report.html_path)
-    return 0 if (counts["failed"] == 0 and counts["interrupted"] == 0 and counts["pending"] == 0 and
+    return 0 if (not descriptor_failures and counts["succeeded"] == len(specs) and
                  (final_status is None or (not final_status["failed"] and not final_status["pending"]))) else 2
 
 

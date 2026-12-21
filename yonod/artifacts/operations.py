@@ -429,6 +429,11 @@ def _derived_metadata(
     }
     if config_metadata:
         metadata["operation_config_metadata"] = copy.deepcopy(dict(config_metadata))
+    if "smiles_preprocessing" in parent.manifest:
+        source = parent.manifest.get("metadata", {})
+        for key in ("feature_spec", "runtime_identity", "resolved_columns", "resolved_roles", "molecular_columns"):
+            if key in source:
+                metadata[key] = copy.deepcopy(source[key])
     return metadata
 
 
@@ -540,6 +545,7 @@ def derive_features(operation_config_path: Path | str) -> DeriveResult:
                 feature_config_identity=f"sha256:{operation_identity}",
                 column_structure=column_structure,
                 lifecycle="derived",
+                smiles_preprocessing=current.manifest.get("smiles_preprocessing"),
                 derived_from=derived_from,
                 metadata=_derived_metadata(current, declaration, operation_identity, config_metadata),
                 diagnostics=diagnostics,

@@ -207,17 +207,28 @@ def validate_split_manifest(manifest: pd.DataFrame, n_splits: int, n_repeats: in
         raise SplitManifestError("split manifest 缺少列：{0}".format(", ".join(missing)))
     if manifest.empty:
         raise SplitManifestError("split manifest 不能为空")
+    for column in ("sample_id", "group_id", "run_id", "split_id", "dataset_sha256"):
+        if manifest[column].isna().any() or manifest[column].astype(str).str.strip().eq("").any():
+            raise SplitManifestError(f"split manifest 的 {column} 不能为空")
+    if not manifest["role"].isin(["train", "valid"]).all():
+        raise SplitManifestError("split manifest 的 role 必须为 train 或 valid")
+    for column in ("repeat", "fold", "source_row_index"):
+        if manifest[column].isna().any() or not pd.api.types.is_integer_dtype(manifest[column]):
+            raise SplitManifestError(f"split manifest 的 {column} 必须为整数")
     expected_pairs = n_splits * n_repeats
     actual_pairs = manifest[["repeat", "fold"]].drop_duplicates()
-    if len(actual_pairs) != expected_pairs:
+    if len(actual_pairs) != expected_pairs or not actual_pairs.groupby("repeat").size().eq(n_splits).all():
         raise SplitManifestError("split manifest 的 repeat/fold 数量错误：{0}，预期 {1}".format(len(actual_pairs), expected_pairs))
+    population_size = manifest["sample_id"].nunique()
+    if manifest.groupby("sample_id")[["group_id", "source_row_index"]].nunique().gt(1).any().any():
+        raise SplitManifestError("split manifest 的同一 sample_id 对应不同组或源行号")
     for (repeat, fold), part in manifest.groupby(["repeat", "fold"], sort=True):
         valid = part[part["role"] == "valid"]
         train = part[part["role"] == "train"]
         if len(valid) == 0 or len(train) == 0:
             raise SplitManifestError("repeat={0}, fold={1} 出现空训练集或验证集".format(repeat, fold))
-        if valid["sample_id"].duplicated().any() or train["sample_id"].duplicated().any():
-            raise SplitManifestError("repeat={0}, fold={1} 中 sample_id 重复".format(repeat, fold))
+        if len(part) != population_size or part["sample_id"].duplicated().any():
+            raise SplitManifestError("repeat={0}, fold={1} 中 sample_id 重复或缺失".format(repeat, fold))
         leaked = set(valid["group_id"]).intersection(train["group_id"])
         if leaked:
             raise SplitManifestError(
@@ -279,7 +290,10 @@ def load_external_split_manifest(
         if source.suffix.lower() == ".parquet":
             manifest = pd.read_parquet(source)
         elif source.suffix.lower() == ".csv":
-            manifest = pd.read_csv(source)
+            # No NA or number inference for opaque fixed-list identities.
+            text = {key: str for key in MANIFEST_WRITE_COLUMNS
+                    if key not in {"repeat", "fold", "source_row_index", "seed"}}
+            manifest = pd.read_csv(source, dtype=text, keep_default_na=False)
         else:
             raise SplitManifestError("外部 split manifest 仅支持 .parquet 或 .csv")
     except SplitManifestError:
@@ -296,7 +310,7 @@ def load_external_split_manifest(
         raise SplitManifestError("外部 split 导入需要唯一、非空的 sample_ids")
     if "dataset_sha256" not in manifest.columns:
         raise SplitManifestError("外部 split manifest 缺少 dataset_sha256")
-    observed_hashes = set(manifest["dataset_sha256"].dropna().astype(str))
+    observed_hashes = set(manifest["dataset_sha256"].astype(str))
     if observed_hashes != {str(dataset_sha256)}:
         raise SplitManifestError("外部 split manifest 的 dataset_sha256 与当前数据不一致")
     if "run_id" not in manifest.columns or manifest["run_id"].isna().any():
@@ -308,6 +322,7 @@ def load_external_split_manifest(
         raise SplitManifestError("外部 split manifest 必须只包含一个有效 split_id")
 
     validate_split_manifest(manifest, n_splits=n_splits, n_repeats=n_repeats)
+    positions = {identifier: i for i, identifier in enumerate(expected_id_list)}
     for (repeat, fold), part in manifest.groupby(["repeat", "fold"], sort=True):
         members = set(part["sample_id"].astype(str))
         if members != expected_ids:
@@ -317,6 +332,8 @@ def load_external_split_manifest(
                 "外部 split 的 sample_id population 与当前任务不一致 "
                 f"(repeat={repeat}, fold={fold}, missing={missing}, unexpected={unexpected})"
             )
+        if not part["sample_id"].astype(str).map(positions).eq(part["source_row_index"]).all():
+            raise SplitManifestError(f"外部 split 的 sample_id 与 source_row_index 不一致 (repeat={repeat}, fold={fold})")
 
     imported = manifest.copy()
     imported["source_run_id"] = source_run_ids[0]

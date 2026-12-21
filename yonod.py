@@ -113,7 +113,7 @@ def _run_schema2_config(config_path: Path, requested_stage: Optional[str]) -> in
             print(f"[features] status={result.status} status_manifest={result.status_manifest_path}")
             for item in result.features:
                 print(f"  - {item.feature_id}: {item.status} {item.manifest_path or item.reason}")
-            return 0 if result.status in {"ready", "partial"} else 2
+            return 0 if result.status == "ready" else 2
         if stage == "train":
             runs = run_train(config_path)
             for run in runs:
@@ -123,10 +123,14 @@ def _run_schema2_config(config_path: Path, requested_stage: Optional[str]) -> in
         if stage == "all":
             result = run_all(config_path)
             print(f"[all] features={result.feature_status} status_manifest={result.feature_status_path}")
+            for failure in result.failed_features:
+                print(f"[feature:failed] {failure}", file=sys.stderr)
             for run in result.training_runs:
                 print(f"  - {run.feature_id} × {run.model}: {run.status} {run.manifest_path}")
             _reports(result.training_runs)
-            return 0 if all(run.status in {"complete", "reused"} for run in result.training_runs) else 2
+            return 0 if not result.failed_features and all(
+                run.status in {"complete", "reused"} for run in result.training_runs
+            ) else 2
         raise ConfigLoadError(f"不支持的 stage：{stage!r}")
     except (ConfigLoadError, FeatureServiceError, TrainingServiceError, FileNotFoundError, ValueError) as exc:
         print(f"[error] YAML 运行配置失败：{exc}", file=sys.stderr)

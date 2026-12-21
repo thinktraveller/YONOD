@@ -25,6 +25,13 @@ from .contracts import (
 )
 
 
+class ManifestDumper(yaml.SafeDumper):
+    """Keep repeated subtrees explicit, as required by load_yaml_mapping."""
+
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+
 class ConfigLoadError(ConfigContractError):
     """Raised for an unsafe, ambiguous, or unsupported YAML configuration."""
 

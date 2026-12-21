@@ -23,7 +23,7 @@ from typing import Any, Dict, Mapping, Sequence
 import numpy as np
 import yaml
 
-from yonod.config.loader import ConfigLoadError, load_yaml_mapping
+from yonod.config.loader import ManifestDumper, ConfigLoadError, load_yaml_mapping
 
 from .contracts import ArtifactContractError, resolve_manifest_path, validate_artifact_manifest
 
@@ -281,7 +281,8 @@ def _require_string(value: Any, field: str) -> str:
 
 def _write_yaml(path: Path, payload: Mapping[str, Any]) -> None:
     with path.open("w", encoding="utf-8", newline="\n") as handle:
-        yaml.safe_dump(dict(payload), handle, allow_unicode=True, sort_keys=False)
+        yaml.dump(dict(payload), handle, Dumper=ManifestDumper,
+                  allow_unicode=True, sort_keys=False)
 
 
 def publish_feature_artifact(
@@ -299,6 +300,7 @@ def publish_feature_artifact(
     derived_from: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
     diagnostics: Mapping[str, Any] | None = None,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically publish a fresh portable package after re-reading it fully.
 
@@ -346,7 +348,7 @@ def publish_feature_artifact(
             }
 
         manifest: Dict[str, Any] = {
-            "schema_version": "2.0",
+            "schema_version": "2.1" if smiles_preprocessing is not None else "2.0",
             "artifact_id": artifact_id,
             "feature_id": feature_id,
             "lifecycle": lifecycle,
@@ -384,6 +386,8 @@ def publish_feature_artifact(
             },
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+        if smiles_preprocessing is not None:
+            manifest["smiles_preprocessing"] = copy.deepcopy(dict(smiles_preprocessing))
         if diagnostics_payload is not None:
             manifest["files"]["diagnostics"] = record(diagnostics_path)
             manifest["diagnostics"] = {

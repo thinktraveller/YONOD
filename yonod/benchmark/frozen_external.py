@@ -38,7 +38,11 @@ from ..universal.report_text import (
 from ..runtime_identity import runtime_identity, require_runtime_identity
 from .. import smiles
 from ..smiles import resolve_policy
-from .molecular_inputs import descriptor_roles, read_table, write_config_snapshot
+from .external_overlap import StructureAudit, check_structures
+from .molecular_report import molecular_report
+from .molecular_inputs import (
+    contains_only_failed_inputs, descriptor_roles, read_table, record_failed_input, write_config_snapshot,
+)
 
 
 EXTERNAL_PROTOCOL = "frozen_train_external_test"
@@ -166,6 +170,7 @@ class FrozenInputs:
     external: smiles.SmilesBatch
     population: Dict[str, Any]
     dataset_sha256: str
+    structures: StructureAudit
 
 
 @dataclass(frozen=True)
@@ -196,7 +201,7 @@ class FrozenExternalTestConfig:
     source_config_sha256: str
 
     @classmethod
-    def from_file(cls, path: Path | str) -> "FrozenExternalTestConfig":
+    def from_file(cls, path: Path | str, *, record_failures: bool = False) -> "FrozenExternalTestConfig":
         source_path = Path(path).resolve()
         source_sha256 = _sha256_file(source_path)
         try:
@@ -251,6 +256,11 @@ class FrozenExternalTestConfig:
         if unknown_targets:
             raise FrozenExternalTestError("external_test.column_map 含未知训练特征列：" + ", ".join(unknown_targets))
         feature_sets = cls._feature_sets(effective.get("descriptors"), molecular_columns)
+        for spec in feature_sets:
+            if spec.algorithm == "drfp":
+                sides = descriptor_roles(roles, spec.columns)
+                if not sides["reactant"] or not sides["product"] or sides["other"]:
+                    raise FrozenExternalTestError("冻结 DRFP 必须显式选择反应物和产物两侧的列")
         required_features = {column for item in feature_sets for column in item.columns}
         missing_map = sorted(required_features.difference(column_map))
         if missing_map:
@@ -284,7 +294,16 @@ class FrozenExternalTestConfig:
         )
         # This is deliberately part of configuration loading: identity, audit,
         # mapping and train/test disjointness fail before descriptor/model work.
-        config.validate_populations()
+        try:
+            config.validate_populations()
+        except smiles.SmilesInputError as exc:
+            if record_failures:
+                record_failed_input(config.outputs_root, exc.batch)
+            raise FrozenExternalTestError(str(exc)) from exc
+        except ValueError as exc:
+            if isinstance(exc, FrozenExternalTestError):
+                raise
+            raise FrozenExternalTestError(str(exc)) from exc
         return config
 
     @staticmethod
@@ -311,9 +330,10 @@ class FrozenExternalTestConfig:
             unknown = sorted(set(columns).difference(molecular_columns))
             if unknown:
                 raise FrozenExternalTestError("descriptors[{0}].columns 不属于 dataset roles：{1}".format(index, ", ".join(unknown)))
-            mode = str(item.get("mode", "concat"))
-            if mode not in {"concat", "sum"}:
-                raise FrozenExternalTestError("descriptors[{0}].mode 必须是 concat 或 sum".format(index))
+            mode = str(item.get("mode", "reaction" if algorithm == "drfp" else "concat"))
+            modes = {"reaction"} if algorithm == "drfp" else {"concat", "sum"}
+            if mode not in modes:
+                raise FrozenExternalTestError(f"descriptors[{index}].mode 不支持 {mode!r}")
             params = item.get("params", {})
             if not isinstance(params, Mapping):
                 raise FrozenExternalTestError("descriptors[{0}].params 必须是 mapping".format(index))
@@ -346,6 +366,7 @@ class FrozenExternalTestConfig:
     def validate_populations(self) -> Dict[str, Any]:
         """Never rebuild a batch from a later version of a pinned CSV."""
         inputs = self.inputs
+        inputs.structures.verify_sources()
         if (_sha256_file(self.dataset_path) != inputs.dataset_sha256
                 or _sha256_file(self.external_path) != self.external_expected_sha256
                 or _sha256_file(self.audit_manifest_path) != self.audit_manifest_sha256
@@ -359,25 +380,22 @@ class FrozenExternalTestConfig:
         if not self.dataset_path.is_file() or not self.external_path.is_file() or not self.audit_manifest_path.is_file():
             missing = [str(path) for path in (self.dataset_path, self.external_path, self.audit_manifest_path) if not path.is_file()]
             raise FrozenExternalTestError("冻结外部测试所需文件不存在：" + ", ".join(missing))
+        if self.dataset_path.samefile(self.external_path):
+            raise FrozenExternalTestError("冻结外测训练表与外测表不能指向同一文件")
         if _sha256_file(self.external_path) != self.external_expected_sha256:
             raise FrozenExternalTestError("外部测试数据 SHA-256 与 YAML 固定值不一致")
         if _sha256_file(self.audit_manifest_path) != self.audit_manifest_sha256:
             raise FrozenExternalTestError("外部审计清单 SHA-256 与 YAML 固定值不一致")
         audit = _read_json(self.audit_manifest_path, "外部审计清单")
         source_sha = audit.get("candidate_source_sha256")
-        if not isinstance(source_sha, str) or len(source_sha) != 64:
+        if (not isinstance(source_sha, str) or len(source_sha) != 64
+                or any(c not in "0123456789abcdef" for c in source_sha.lower())):
             raise FrozenExternalTestError("外部审计清单缺少 candidate_source_sha256")
-        overlap = audit.get("exact_canonical_overlap")
-        if not isinstance(overlap, Mapping) or any(int(overlap.get(name, -1)) != 0 for name in ("acid", "amine", "product")):
-            raise FrozenExternalTestError("外部审计清单未证明 A/B/P canonical overlap 均为零")
 
-        train_source, train = read_table(
-            self.dataset_path, self.smiles_policy, text_columns=[self.sample_id_col],
-        )
         required_train = [self.sample_id_col, self.label_col, *self.smiles_cols]
-        missing_train = sorted(set(required_train).difference(train.columns))
-        if missing_train:
-            raise FrozenExternalTestError("训练数据缺少列：" + ", ".join(missing_train))
+        train_source, train = read_table(
+            self.dataset_path, self.smiles_policy, text_columns=[self.sample_id_col], usecols=required_train,
+        )
         train_ids = _require_unique_text(train, self.sample_id_col, "训练数据")
         train_y = pd.to_numeric(train[self.label_col], errors="coerce")
         if train_y.isna().any() or not np.isfinite(train_y.to_numpy(dtype=float)).all():
@@ -439,6 +457,8 @@ class FrozenExternalTestConfig:
             train_source, train[[self.sample_id_col, self.label_col, *columns]].copy(),
             id_col=self.sample_id_col, roles=feature_roles, policy=self.smiles_policy,
             mapping=smiles.load_mapping(self.raw["dataset"], self.source_path), audit_dir=None,
+            trace_origin=("prepared_csv_only" if (self.raw.get("metadata") or {}).get("wizard_column_mapping")
+                          else "submitted_csv"),
         )
         column_map = {self.sample_id_col: self.external_sample_id_col,
                       **{name: self.external_column_map[name] for name in columns}}
@@ -452,15 +472,23 @@ class FrozenExternalTestConfig:
         )
         if train_batch.record["rules_sha256"] != external_batch.record["rules_sha256"]:
             raise FrozenExternalTestError("训练和外测的 SMILES 处理规则不一致")
+        structures = check_structures(self, audit, train_source, external_source, train_batch, external_batch)
         population.update({
             "smiles_preprocessing": train_batch.record,
             "external_smiles_preprocessing": external_batch.record,
+            "structure_audit": structures.summary,
+            "smiles_overlap": [
+                {"descriptor": spec.name, "models": list(self.models), "partition": "external_test",
+                 **train_batch.overlap(train_ids, external_ids, spec.columns, other=external_batch)}
+                for spec in self.feature_sets
+            ],
         })
-        return FrozenInputs(train_batch, external_batch, population, train_source.sha256)
+        return FrozenInputs(train_batch, external_batch, population, train_source.sha256, structures)
 
     def normalized_for_hash(self, population: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "evaluation_protocol": EXTERNAL_PROTOCOL,
+            "source_config_sha256": self.source_config_sha256,
             "dataset_path": str(self.dataset_path),
             "dataset_sha256": _sha256_file(self.dataset_path),
             **{key: population[key] for key in ("smiles_preprocessing", "external_smiles_preprocessing")
@@ -554,7 +582,10 @@ def _layout(root: Path) -> Dict[str, Path]:
     }
 
 
-def _feature_matrix(frame: pd.DataFrame, feature_set: ExternalFeatureSet, *, config_path: Path | None = None) -> np.ndarray:
+def _feature_matrix(
+    frame: pd.DataFrame, feature_set: ExternalFeatureSet, *, config_path: Path | None = None,
+    smiles_preprocessing: Mapping[str, Any] | None = None,
+) -> np.ndarray:
     runtime = runtime_identity(descriptors=[{"algorithm": feature_set.algorithm, "params": feature_set.params}], config_path=config_path)
     params = copy.deepcopy(feature_set.params)
     if feature_set.algorithm == "chemical_vae" and config_path is not None:
@@ -564,18 +595,21 @@ def _feature_matrix(frame: pd.DataFrame, feature_set: ExternalFeatureSet, *, con
     matrix, numeric, mask = build_universal_features(
         smiles_cols=list(feature_set.columns),
         numeric_cols=[],
-        df=frame,
+        df=frame.loc[:, list(feature_set.columns)],
         desc_name=feature_set.algorithm,
         mode=feature_set.mode,
         descriptor_config=params,
+        smiles_roles=(descriptor_roles(smiles_preprocessing["rules"]["roles"], feature_set.columns)
+                      if smiles_preprocessing is not None else None),
+        smiles_preprocessing=smiles_preprocessing,
     )
     require_runtime_identity(runtime, runtime_identity(descriptors=[{"algorithm": feature_set.algorithm, "params": feature_set.params}], config_path=config_path))
-    if numeric is not None or not bool(np.asarray(mask, dtype=bool).all()):
+    if numeric is not None or np.shape(mask) != (len(frame),) or not bool(np.asarray(mask, dtype=bool).all()):
         raise FrozenExternalTestError(
             "冻结外部测试描述符不得丢弃行或注入未声明数值特征；请修复输入而不是缩小外部样本"
         )
     matrix = np.asarray(matrix)
-    if matrix.ndim != 2 or matrix.shape[1] == 0 or not np.isfinite(matrix).all():
+    if matrix.ndim != 2 or matrix.shape[0] != len(frame) or matrix.shape[1] == 0 or not np.isfinite(matrix).all():
         raise FrozenExternalTestError("描述符产生非有限或空特征矩阵")
     return matrix
 
@@ -652,6 +686,7 @@ def _markdown_table(frame: pd.DataFrame) -> str:
 
 def _render_reports(contract: FrozenExternalContract, metrics: pd.DataFrame, paths: Mapping[str, Path]) -> None:
     population = contract.population
+    molecular_html, molecular_markdown = molecular_report(population)
     display_metrics = metrics.drop(columns=["config_hash"], errors="ignore")
     time_columns = [column for column in ("train_time_s", "predict_time_s") if column in display_metrics]
     for column in time_columns:
@@ -672,11 +707,13 @@ def _render_reports(contract: FrozenExternalContract, metrics: pd.DataFrame, pat
         "- external rows: {0}".format(population["n_external"]),
         "- external bootstrap groups retained in prediction artifact: {0}".format(population["n_external_groups"]),
         "- train/external sample-ID intersection: 0 (validated before descriptors or fit)",
-        "- external labels were loaded only after each prediction was generated in memory.",
+        "- external labels were loaded only after all predictions were generated in memory.",
         "",
         "## 评估方法",
         "",
         _markdown_table(evaluation),
+        "",
+        molecular_markdown,
         "",
         "## Single external-test metrics",
         "",
@@ -693,7 +730,7 @@ def _render_reports(contract: FrozenExternalContract, metrics: pd.DataFrame, pat
 <h1>Frozen development → external test report</h1>
 <p><strong>Protocol:</strong> {protocol}. One frozen development fit and one external prediction; not CV and not eligible for strict-CV ranking.</p>
 <ul><li>run ID: <code>{run_id}</code></li><li>train rows: {n_train}</li><li>external rows: {n_external}</li><li>external groups: {n_groups}</li><li>train/external sample-ID intersection: 0</li><li>external labels loaded after prediction</li></ul>
-<h2>评估方法</h2>{evaluation}
+<h2>评估方法</h2>{evaluation}{molecular}
 <h2>Single external-test metrics</h2>{table}
 <p>No interval, hypothesis test, or equivalence conclusion is produced by this single-fit adapter.</p>
 <h2>指标怎么算</h2>{metric_explanation}
@@ -702,6 +739,7 @@ def _render_reports(contract: FrozenExternalContract, metrics: pd.DataFrame, pat
         n_train=population["n_train"], n_external=population["n_external"],
         n_groups=population["n_external_groups"], table=html_table,
         evaluation=evaluation.to_html(index=False, escape=True),
+        molecular=molecular_html,
         metric_explanation=metric_explanation_html(),
     )
     _atomic_text(markdown, paths["report"] / "external_test_report.md")
@@ -710,15 +748,15 @@ def _render_reports(contract: FrozenExternalContract, metrics: pd.DataFrame, pat
 
 def run_frozen_external_test(config_path: Path | str) -> int:
     """Execute one frozen-training/external-test task through its YAML contract."""
-    config = FrozenExternalTestConfig.from_file(config_path)
+    config = FrozenExternalTestConfig.from_file(config_path, record_failures=True)
     contract = create_frozen_external_contract(config)
     paths = _layout(config.outputs_root)
     manifest_path = paths["manifests"] / "run_manifest.json"
     if config.outputs_root.exists() and not manifest_path.exists() and any(
-        entry.name != ".gitkeep"
-        or entry.is_symlink()
-        or not entry.is_file()
-        or entry.stat().st_size != 0
+        entry.is_symlink() or not (
+            (entry.name == ".gitkeep" and entry.is_file() and entry.stat().st_size == 0)
+            or (entry.name == "feature" and contains_only_failed_inputs(entry))
+        )
         for entry in config.outputs_root.iterdir()
     ):
         raise FrozenExternalTestError(
@@ -730,13 +768,15 @@ def run_frozen_external_test(config_path: Path | str) -> int:
         if existing.get("config_hash") != contract.config_hash:
             raise FrozenExternalTestError("输出目录已被不同配置占用；请新建 result/<task_name>/ 目录")
         raise FrozenExternalTestError("冻结外部测试输出已存在；该适配器不覆盖或重训既有单次外部测试")
+    _atomic_json(contract.manifest, manifest_path)
     write_config_snapshot(
         config.source_path, paths["manifests"] / "source_config.yaml",
         config.source_config_sha256, resume=False,
     )
     config.inputs.train.write(paths["feature"] / "docs")
     config.inputs.external.write(paths["feature"] / "docs")
-    _atomic_json(contract.manifest, manifest_path)
+    for audit_batch in config.inputs.structures.batches:
+        audit_batch.write(paths["feature"] / "docs")
     population_manifest = {
         "run_id": contract.run_id,
         "config_hash": contract.config_hash,
@@ -753,6 +793,8 @@ def run_frozen_external_test(config_path: Path | str) -> int:
             "source_id_sha256": contract.population["external_source_id_sha256"],
         },
         "sample_id_intersection_count": 0,
+        "structure_audit": contract.population["structure_audit"],
+        "smiles_overlap": contract.population["smiles_overlap"],
         "no_split_manifest": True,
     }
     _atomic_json(population_manifest, paths["manifests"] / "dual_population_manifest.json")
@@ -762,16 +804,22 @@ def run_frozen_external_test(config_path: Path | str) -> int:
     train_ids = train[config.sample_id_col].astype(str).tolist()
     external_ids = external_features[config.sample_id_col].astype(str).tolist()
     y_train = train[config.label_col].to_numpy(dtype=float)
-    metric_rows: list[Dict[str, Any]] = []
+    pending_predictions = []
     for feature_set in config.feature_sets:
         require_runtime_identity(
             contract.manifest["benchmark_config"]["runtime_identity"],
             config.normalized_for_hash(contract.population)["runtime_identity"],
         )
-        x_train = _feature_matrix(train, feature_set, config_path=config.source_path)
-        x_external = _feature_matrix(external_features, feature_set, config_path=config.source_path)
+        x_train = _feature_matrix(
+            train, feature_set, config_path=config.source_path, smiles_preprocessing=config.inputs.train.record,
+        )
+        x_external = _feature_matrix(
+            external_features, feature_set, config_path=config.source_path,
+            smiles_preprocessing=config.inputs.external.record,
+        )
         schema_hash = _feature_schema_hash(feature_set, x_train, x_external)
         for model in config.models:
+            config.validate_populations()
             model_config = config.model_configs[model]
             try:
                 estimator, factory_audit = construct_estimator(model_config, n_features=x_train.shape[1], n_train=len(x_train))
@@ -784,52 +832,58 @@ def run_frozen_external_test(config_path: Path | str) -> int:
             timer = time.perf_counter()
             y_pred = np.asarray(estimator.predict(x_external), dtype=float)
             predict_time_s = time.perf_counter() - timer
-            if not np.isfinite(y_pred).all():
-                raise FrozenExternalTestError("模型 {0} 产生 NaN/inf 外部预测".format(model))
-            # This is intentionally the first point at which external labels
-            # are read; the estimator has already been fitted and predicted.
-            y_true = _external_labels_after_predict(config, external_ids)
-            suffix = "{0}__{1}".format(feature_set.name, model)
-            prediction = pd.DataFrame({
-                "run_id": contract.run_id,
-                "config_hash": contract.config_hash,
-                "evaluation_protocol": EXTERNAL_PROTOCOL,
-                "partition": "external_test",
-                "sample_id": external_ids,
-                "external_source_id": external_features["external_source_id"].astype(str).tolist(),
-                "external_group_id": external_features["external_group_id"].astype(str).tolist(),
-                "descriptor": feature_set.name,
-                "model": model,
-                "y_true": y_true,
-                "y_pred": y_pred,
-                "feature_schema_hash": schema_hash,
-            })
-            prediction_path = _atomic_parquet(prediction, paths["predictions"] / (suffix + ".parquet"))
-            metadata = {
-                "run_id": contract.run_id,
-                "config_hash": contract.config_hash,
-                "evaluation_protocol": EXTERNAL_PROTOCOL,
-                "partition": "frozen_development_to_external_test",
-                "descriptor": feature_set.name,
-                "model": model,
-                "n_train": int(len(train_ids)),
-                "n_external": int(len(external_ids)),
-                "train_sample_id_sha256": contract.population["train_sample_id_sha256"],
-                "external_sample_id_sha256": contract.population["external_sample_id_sha256"],
-                "external_source_id_sha256": contract.population["external_source_id_sha256"],
-                "external_label_phase": "loaded_after_predict",
-                "external_labels_used_for_fit": False,
-                "external_labels_used_for_scaling": False,
-                "external_labels_used_for_model_selection": False,
-                "feature_schema_hash": schema_hash,
-                "factory_audit": factory_audit,
-                "train_time_s": float(train_time_s),
-                "predict_time_s": float(predict_time_s),
-                "started_at_utc": started,
-                "prediction_path": str(prediction_path),
-            }
-            _atomic_json(metadata, paths["folds"] / (suffix + ".json"))
-            metric_rows.append(_metric_row(contract, feature_set.name, model, y_true, y_pred, train_time_s, predict_time_s))
+            if y_pred.shape != (len(external_ids),) or not np.isfinite(y_pred).all():
+                raise FrozenExternalTestError(f"模型 {model} 的外部预测数量错误或含 NaN/inf")
+            pending_predictions.append(
+                (feature_set, model, y_pred.copy(), schema_hash, factory_audit, train_time_s, predict_time_s, started)
+            )
+
+    # No model in a multi-combination task can see labels from an earlier
+    # evaluation. Pin both input snapshots until the last prediction exists.
+    y_true = _external_labels_after_predict(config, external_ids)
+    metric_rows: list[Dict[str, Any]] = []
+    for feature_set, model, y_pred, schema_hash, factory_audit, train_time_s, predict_time_s, started in pending_predictions:
+        suffix = "{0}__{1}".format(feature_set.name, model)
+        prediction = pd.DataFrame({
+            "run_id": contract.run_id,
+            "config_hash": contract.config_hash,
+            "evaluation_protocol": EXTERNAL_PROTOCOL,
+            "partition": "external_test",
+            "sample_id": external_ids,
+            "external_source_id": external_features["external_source_id"].astype(str).tolist(),
+            "external_group_id": external_features["external_group_id"].astype(str).tolist(),
+            "descriptor": feature_set.name,
+            "model": model,
+            "y_true": y_true,
+            "y_pred": y_pred,
+            "feature_schema_hash": schema_hash,
+        })
+        prediction_path = _atomic_parquet(prediction, paths["predictions"] / (suffix + ".parquet"))
+        metadata = {
+            "run_id": contract.run_id,
+            "config_hash": contract.config_hash,
+            "evaluation_protocol": EXTERNAL_PROTOCOL,
+            "partition": "frozen_development_to_external_test",
+            "descriptor": feature_set.name,
+            "model": model,
+            "n_train": int(len(train_ids)),
+            "n_external": int(len(external_ids)),
+            "train_sample_id_sha256": contract.population["train_sample_id_sha256"],
+            "external_sample_id_sha256": contract.population["external_sample_id_sha256"],
+            "external_source_id_sha256": contract.population["external_source_id_sha256"],
+            "external_label_phase": "loaded_after_predict",
+            "external_labels_used_for_fit": False,
+            "external_labels_used_for_scaling": False,
+            "external_labels_used_for_model_selection": False,
+            "feature_schema_hash": schema_hash,
+            "factory_audit": factory_audit,
+            "train_time_s": float(train_time_s),
+            "predict_time_s": float(predict_time_s),
+            "started_at_utc": started,
+            "prediction_path": str(prediction_path),
+        }
+        _atomic_json(metadata, paths["folds"] / (suffix + ".json"))
+        metric_rows.append(_metric_row(contract, feature_set.name, model, y_true, y_pred, train_time_s, predict_time_s))
     metrics = pd.DataFrame.from_records(metric_rows)
     metrics_path = paths["metrics"] / "external_test_metrics.csv"
     if metrics_path.exists():

@@ -30,7 +30,7 @@ from ..features.numeric_conditions import NumericConditionsError, normalise_nume
 from .. import smiles
 from ..smiles import resolve_policy
 from .layout import resolve_benchmark_output_layout
-from .molecular_inputs import read_table, write_config_snapshot
+from .molecular_inputs import descriptor_roles, read_table, write_config_snapshot
 
 
 class BenchmarkConfigError(ValueError):
@@ -334,10 +334,10 @@ class BenchmarkConfig:
         molecular_columns: list[str] = []
         for role in ("reactants", "products", "others"):
             molecular_columns.extend(str(column) for column in roles.get(role, []) or [])
-        smiles_cols = _require_string_list(
-            molecular_columns,
-            "dataset.column_roles.reactants/products/others",
-        )
+        categoricals = tuple(roles.get("categoricals") or ())
+        smiles_cols = (_require_string_list(
+            molecular_columns, "dataset.column_roles.reactants/products/others",
+        ) if molecular_columns or not categoricals else ())
         dataset_path = resolve_config_path(source_path, str(dataset["path"]))
         artifact_output_dir = resolve_config_path(source_path, str(raw["artifacts"]["output_dir"]))
         outputs = raw.get("outputs")
@@ -411,10 +411,18 @@ class BenchmarkConfig:
         if cv["n_repeats"] < 1 or cv["n_splits"] < 2:
             raise BenchmarkConfigError("evaluation.n_repeats 必须 >= 1，evaluation.n_splits 必须 >= 2")
 
-        feature_sets = cls._schema2_feature_sets(raw["descriptors"], smiles_cols)
+        policy = resolve_policy(dataset)
+        feature_sets = cls._schema2_feature_sets(
+            raw["descriptors"], smiles_cols, roles=roles, canonical=policy["mode"] == "canonical",
+        )
         active_feature_names = tuple(str(item["name"]) for item in feature_sets)
         model_configs, legacy_model_kwargs = cls._schema2_model_configs(raw.get("model_params", {}), raw["models"])
         numeric_contract = normalise_numeric_contract(dataset)
+        if strategy == "precomputed_column":
+            visible = {c for spec in feature_sets for c in spec["component_cols"]}
+            visible.update(entry["source"] for entry in numeric_contract["columns"])
+            if grouping["group_column"] in visible:
+                raise BenchmarkConfigError("预先指定的 grouping.group_column 不能同时作为模型输入")
         if numeric_contract["columns"] and "autogluon" in raw["models"]:
             raise BenchmarkConfigError(
                 "strict AutoGluon 的内部验证/集成子折尚不能保证数值处理只拟合子折训练行"
@@ -434,7 +442,8 @@ class BenchmarkConfig:
             "numeric_contract": numeric_contract,
             "dataset_roles": copy.deepcopy(dict(roles)),
             "dataset": copy.deepcopy(dict(dataset)),
-            "smiles_policy": resolve_policy(dataset),
+            "wizard_prepared": bool((raw.get("metadata") or {}).get("wizard_column_mapping")),
+            "smiles_policy": policy,
             "source_config_sha256": _sha256_file(source_path),
         }
         for field in ("population_id", "dataset_id"):
@@ -461,7 +470,9 @@ class BenchmarkConfig:
         )
 
     @staticmethod
-    def _schema2_feature_sets(value: Any, smiles_cols: Sequence[str]) -> tuple[Dict[str, Any], ...]:
+    def _schema2_feature_sets(
+        value: Any, smiles_cols: Sequence[str], *, roles: Mapping[str, Any], canonical: bool,
+    ) -> tuple[Dict[str, Any], ...]:
         if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or not value:
             raise BenchmarkConfigError("stage: benchmark 的 descriptors 必须是非空列表")
         feature_sets = []
@@ -481,10 +492,15 @@ class BenchmarkConfig:
                     "descriptors[{0}].lifecycle 必须显式为 static_descriptor 或 fold_transform".format(index)
                 )
             columns = _require_string_list(item.get("columns"), "descriptors[{0}].columns".format(index))
-            unknown = [column for column in columns if column not in smiles_cols]
+            allowed = set(smiles_cols)
+            if algorithm == "ohe":
+                allowed.update(roles.get("categoricals") or ())
+                if lifecycle != "fold_transform":
+                    raise BenchmarkConfigError("严格 OHE 必须使用 fold_transform，不能在全表上拟合词表")
+            unknown = [column for column in columns if column not in allowed]
             if unknown:
                 raise BenchmarkConfigError(
-                    "descriptors[{0}].columns 必须属于 dataset.column_roles 的 reactants/products/others：{1}".format(
+                    "descriptors[{0}].columns 必须来自分子角色或 OHE 声明的 categoricals：{1}".format(
                         index, ", ".join(unknown)
                     )
                 )
@@ -500,17 +516,33 @@ class BenchmarkConfig:
             params = item.get("params", {})
             if not isinstance(params, Mapping):
                 raise BenchmarkConfigError("descriptors[{0}].params 必须是 mapping".format(index))
-            mode = str(item.get("mode", "concat")).strip()
-            if mode not in {"concat", "sum"}:
-                raise BenchmarkConfigError("descriptors[{0}].mode 必须为 concat 或 sum".format(index))
-            feature_sets.append({
+            mode = str(item.get("mode", "reaction" if algorithm == "drfp" else "concat")).strip()
+            if algorithm == "drfp":
+                sides = descriptor_roles(roles, columns)
+                if mode != "reaction" or not sides["reactant"] or not sides["product"] or sides["other"]:
+                    raise BenchmarkConfigError(
+                        f"descriptors[{index}] DRFP 必须为 reaction，显式选择反应物和产物两侧的列"
+                    )
+            elif mode not in {"concat", "sum"} or (algorithm == "ohe" and mode != "concat"):
+                raise BenchmarkConfigError(f"descriptors[{index}].mode 不支持 {mode!r}")
+            feature_set = {
                 "name": feature_id,
                 "algorithm": algorithm,
                 "kind": "fold_transform" if lifecycle == "fold_transform" else "precomputed_descriptor",
                 "component_cols": list(columns),
+                "molecular_columns": [name for name in columns if name in smiles_cols],
                 "mode": mode,
                 "params": copy.deepcopy(dict(params)),
-            })
+            }
+            if algorithm == "ohe":
+                # Existing strict runs used zero blocks and float64 regardless
+                # of the ordinary OHE defaults in the original declaration.
+                options = {"missing_policy": "zero_block", "dtype": "float64", "handle_unknown": "ignore"}
+                if canonical:
+                    from ..descriptors.registry import normalise_feature_specs
+                    options = normalise_feature_specs([{**item, "params": {**options, **params}}])[0].params
+                feature_set["ohe_options"] = options
+            feature_sets.append(feature_set)
         names = [str(item["name"]) for item in feature_sets]
         if len(set(names)) != len(names):
             raise BenchmarkConfigError("descriptors 的 id 不能重复")
@@ -583,9 +615,10 @@ class BenchmarkConfig:
                 text_columns.append(self.grouping["group_column"])
             source, frame = read_table(
                 self.dataset_path, self.raw["smiles_policy"], text_columns=text_columns,
+                categoricals=set(self.raw["dataset_roles"].get("categoricals") or ()) - set(self.smiles_cols),
             )
         required = [self.sample_id_col, self.label_col, *self.smiles_cols, *numeric_cols]
-        required.extend(col for spec in self.feature_sets for col in spec["component_cols"] if col not in required)
+        required = list(dict.fromkeys([*required, *(col for spec in self.feature_sets for col in spec["component_cols"])]))
         missing = [column for column in required if column not in frame.columns]
         if missing:
             raise BenchmarkConfigError(f"数据集缺少列：{', '.join(missing)}")
@@ -609,9 +642,10 @@ class BenchmarkConfig:
         if source is None:
             return frame, None
         batch = smiles.prepare_smiles(
-            source, frame.copy(), id_col=self.sample_id_col, roles=self.raw["dataset_roles"],
+            source, frame, id_col=self.sample_id_col, roles=self.raw["dataset_roles"],
             policy=self.raw["smiles_policy"], audit_dir=None,
             mapping=smiles.load_mapping(self.raw["dataset"], self.source_path),
+            trace_origin="prepared_csv_only" if self.raw["wizard_prepared"] else "submitted_csv",
         )
         if _sha256_file(self.dataset_path) != source.sha256:
             raise BenchmarkConfigError(f"严格 benchmark 读取过程中数据表已改变：{self.dataset_path}")
@@ -651,6 +685,7 @@ class BenchmarkConfig:
                 smiles_preprocessing = batch.record
             normalized.update({
                 "smiles_preprocessing": dict(smiles_preprocessing),
+                "source_config_sha256": self.raw["source_config_sha256"],
                 "dataset_roles": self.raw["dataset_roles"],
                 "diagnostics": self.raw["outputs"]["diagnostics"],
             })
@@ -721,7 +756,7 @@ def create_benchmark_contract(config: BenchmarkConfig) -> BenchmarkContract:
     if config.split_manifest_path is not None:
         manifest["external_split_manifest"] = {
             "source_path": str(config.split_manifest_path),
-            "sha256": _sha256_file(config.split_manifest_path),
+            "sha256": normalized["external_split_manifest_sha256"],
             "import_policy": "validated_membership_then_task_local_run_id",
         }
     for optional_field in ("population_id", "dataset_id", "paper_exact", "evaluation_protocol"):
@@ -759,7 +794,8 @@ def write_run_manifest(contract: BenchmarkContract) -> Path:
                 f"运行目录已被不同配置占用：{contract.run_dir}；请使用新的 outputs.root"
             )
         for key in ("schema_version", "run_id", "dataset_sha256", "benchmark_config",
-                    "source_config_sha256", "source_config_snapshot", "smiles_preprocessing"):
+                    "source_config_sha256", "source_config_snapshot", "smiles_preprocessing",
+                    "external_split_manifest", "smiles_overlap"):
             if previous.get(key) != contract.manifest.get(key):
                 raise BenchmarkConfigError(f"严格 benchmark 的运行清单 {key} 不匹配，拒绝恢复")
     resume = manifest_path.exists()
