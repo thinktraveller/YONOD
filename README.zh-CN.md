@@ -288,7 +288,7 @@ python -u .\generate_yaml_config.py
 按屏幕提示依次填写：
 
 1. 输入 CSV 路径，给任务取一个新名字，例如 `my_reaction`。名称只用英文字母、数字、下划线或短横杠；已有同名配置或非空结果目录时需换名。
-2. 选择稳定编号列，再依次选择参考值、反应物、产物、其他组分和数值条件列。按当前屏幕列号作答，各步骤的编号可能不同；没有其他组分或数值条件时可按提示回车跳过。
+2. 分子预处理回车选择 `canonical`，需要沿用原协议时输入 `legacy`。随后选择稳定编号列，再依次选择参考值、反应物、产物、其他组分和数值条件列。按当前屏幕列号作答，各步骤的编号可能不同；没有其他组分或数值条件时可按提示回车跳过。
 3. 核对无效行提示。生成器会另存规范化 CSV，并从中排除无效标签或结构等记录；运行前检查排除原因和剩余行数。
 4. 首次使用在描述符菜单输入 `1` 选择 Morgan；询问是否编辑编码配置时可回车使用默认设置。默认包含选中的反应物、其他组分和产物，需确认这些信息在实际预测时可获得。
 5. 在模型菜单输入 `2` 选择 Random Forest。描述符或模型菜单直接回车会选择多种方法，其中有的需要额外权重或依赖，首次不要在这两处留空。
@@ -344,6 +344,16 @@ Copy-Item example.yaml config\my_reaction.yaml
 
 原始格式样例使用12条人工记录、两折和10棵RF树，只用于轻量工程冒烟测试。研究任务需要按自己的问题确定数据量、模型设置和检验设计。
 
+### 分子输入如何处理
+
+生成器按 [example.yaml](example.yaml) 写入 `dataset.smiles_preprocessing.mode`。只有整项未声明时才提示并沿用 `legacy`，三份教学配置均属此类。空对象、空值或未知设置会被拒绝。MFP 的 `vjethbkm` 配置、`raw_csv_value` 及按原始类别定义的论文 OHE 协议必须使用 `legacy`。
+
+`canonical` 逐列用 RDKit 生成规范异构 SMILES。例如，`CCO`、`OCC` 与 `C(C)O` 的编码输入相同，三条实验记录和各自的 ID 仍然保留。点分隔盐、形式电荷、同位素、原子映射和已声明的立体化学都会保留。程序不脱盐、不中和、不转换互变异构体，也不交换列或改变指纹手性参数。OHE 仅对明确兼具分子角色的列应用该转换。普通类别和分组键保持原有语义。
+
+- 每个训练就绪的分子列填写一个完整 SMILES。可选组分缺失时留空。字面 `NA` 仍须通过分子解析。解析或编码失败时按报错定位文件、行、样本和列。序列编码器仍有字符和长度限制。
+- 保留原始 CSV、生成器的映射文件和准备表。`feature/docs/smiles_audit.csv` 关联源单元格、片段序号、实际输入和状态。后续修订可能使用带摘要后缀的文件名，具体文件及摘要以清单为准。仅有准备表时，只能追溯至所提交的表。
+- `train` 核验所给特征清单，不重算描述符。仅更正标签时，可复用核验通过的静态特征。特征不兼容时，用新任务执行 `features` 或 `all`。报告按实际划分分别统计单列与有序组合的交集。仅凭结构重叠无法判定泄漏。
+
 ### 使用已保存模型预测
 
 激活 `yonod` 后，从项目根目录运行下列命令。Linux Bash 和 Windows Conda PowerShell 的命令相同。
@@ -354,8 +364,10 @@ python -u generate_yaml_config.py
 
 1. 在首提示输入 `predict`。提供已完成的训练任务目录或运行清单，再选描述符和回归器。使用教学数据时，先运行上文的随机划分示例，再输入 `result/example/random_split_test`。
 2. 选择策略，并输入新的预测任务名。`fold_mean` 对所有重复中的全部预期折取逐行算术平均，只有折模型可用时默认选它。`single_fold` 使用指定重复中的一折。`final` 使用在全开发集上拟合并保存的最终模型。折模型和最终模型都可用时，需要明确选择策略。
-3. 按 `result/<任务名>/feature/prediction_fields.md` 中的列名和单位填写同目录的 `prediction_input.csv`。每行使用唯一 ID，并提供模型所需的列。模型训练时使用了产物 SMILES，预测时也要填写。OHE 类别请填训练数据整理后的实际文本。实测标签可省略，预测时会忽略该列。
-4. 运行 `python -u predict.py`，在首提示提供生成的 `config/<任务名>.yaml`。按输入行序排列的预测值见 `result/<任务名>/prediction/predictions.csv`，同目录的 `run_manifest.yaml`、`report.html` 和 `report.md` 记录所选模型与原目标尺度。
+3. 按 `result/<任务名>/feature/prediction_fields.md` 中的列名和单位填写同目录的 `prediction_input.csv`。每行使用唯一 ID，并提供模型所需的列。模型训练时使用了产物 SMILES，预测时也要填写。普通 OHE 类别按训练整理后的文本填写，分子字段按模板每列填写一个 SMILES。实测标签可省略，预测时会忽略该列。
+4. 运行 `python -u predict.py`，在首提示提供生成的 `config/<任务名>.yaml`。按输入行序排列的预测值见 `result/<任务名>/prediction/predictions.csv`，同目录的 `smiles_audit.csv` 记录原始字段和实际输入，`run_manifest.yaml`、`report.html` 和 `report.md` 记录所选模型、预处理规则与原目标尺度。
+
+预测从所选模型恢复规则，预测 YAML 不接受策略覆盖。新特征清单使用 2.1 版，普通训练清单使用 2.0 版，严格交叉验证清单使用第 3 版，模型包使用 v2。新版 `legacy` 任务也保存完整记录。历史 v1 模型必须有匹配的旧配置、运行清单、运行环境、资产与拟合状态，严格折还需成功的任务记录。请保留整个训练目录。证据缺失、成员策略冲突或输入无效时，整批预测停止发布。
 
 生成器负责准备和校验文件。训练与评估 YAML 交给 `yonod.py`，预测 YAML 交给 `predict.py`。执行失败时，根据报错核对列名、样本 ID、单位、模型成员或运行环境。成功结果受覆盖保护。另做一批预测时使用新任务名。
 
@@ -588,7 +600,9 @@ python -u .\yonod.py
 
 - YAML 的 `external_test.expected_sha256` 固定外测 CSV 的版本；`audit_manifest` 指定已审阅的 JSON，`audit_manifest_sha256` 固定其准确字节，用于识别数据与审计版本。
 - 审计记录 `candidate_source_sha256`、`physical_dataset_id`、行数，以及胺、酸、产物的 `exact_canonical_overlap`。本例的候选来源就是外测 CSV；真实研究也可能引用更上游的来源文件。
-- 运行器在执行前检查文件存在、YAML 中固定的两份文件哈希、必需来源与零重叠声明、声明的行数，以及由 `physical_dataset_id` 确定的来源编号前缀；它不自行重算规范化结构交集，也不证明实验来源独立。
+- 运行器检查两份文件的摘要、来源、零重叠声明、行数和由 `physical_dataset_id` 确定的来源编号前缀。此教学例使用 `legacy`，只核对重叠声明。
+- 采用 `canonical` 时，在审计 JSON 的 `structure_columns.train` 和 `structure_columns.external` 下，各自将 `amine`、`acid`、`product` 映射到准确列名。拟合前分别重算三个结构交集，均须与声明一致且为零。
+- 消融后任务 CSV 缺少审计所需结构时，可在对应的 `structure_sources.train` 或 `structure_sources.external` 中指定独立完整结构表。提供相对于审计 JSON 的 `path`、该表的 `sha256`、对应任务 CSV 的 `dataset_sha256` 和 `sample_id_col`，外测表还须提供 `source_id_col`。仅用于审计的列不进入模型。
 - 删除该文件会使外测校验失败。为通过校验而手改零重叠声明不等于完成审计；哈希只能固定文件版本，不能证明声明真实。
 
 修改训练或外测记录时，应重新核查实际结构与来源，更新审计 JSON 及其哈希，并更新 YAML 中的外测 CSV 哈希。可按上文 Bash/PowerShell 命令计算正确文件的哈希，不能将本例零值或人工来源声明照搬到真实研究。结果中保留审计限制，避免将未经核查的数据版本或没有依据的独立性声明当作已审阅的外测记录。

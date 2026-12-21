@@ -6520,6 +6520,294 @@ jobs:
         if ($env:CONDA_DEFAULT_ENV -ne "yonod") { throw "Conda yonod activation failed" }
         python -c "import os,subprocess,sys; platform=os.environ['YONOD_CI_PLATFORM']; assert platform in ('linux','windows'); subprocess.run([sys.executable,'_verify/verify_molmetalm_candidate_20261115.py','accept','--task-name','dependency_candidate_20261115_'+platform+'_molmetalm_r3'],check=True)"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Materialize molecular input verifier under _verify
+      shell: pwsh
+      env:
+        YONOD_SMILES_CHECK: |
+          """Exercise the public YAML entry points and compare saved members on the actual runner."""
+          import csv
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          import joblib
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          import yaml
+          from rdkit import Chem
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root))
+          evidence = root / "backup" / "ci-acceptance"
+          logs = root / "logs"
+          guard = root / "_verify" / "predict_guard"
+          for folder in (evidence, logs, guard):
+              folder.mkdir(parents=True, exist_ok=True)
+          assert Path(os.environ["CONDA_PREFIX"]).name == "yonod" and sys.version_info[:2] == (3, 9)
+          assert rdkit.__version__ == "2023.09.5"
+          results = {"platform": sys.platform, "python": sys.version.split()[0], "rdkit": rdkit.__version__,
+                     "absolute_tolerance": 1e-12, "runs": [], "replays": []}
+          guard.joinpath("sitecustomize.py").write_text('''
+          import os, sys
+          def check(frame, event, arg):
+              if event == "call":
+                  name = frame.f_code.co_name
+                  module = frame.f_globals.get("__name__") or ""
+                  if module.startswith(("sklearn.", "yonod.", "optuna.")) and name in {
+                      "fit", "fit_transform", "_fit", "partial_fit", "run_train", "run_all",
+                      "run_benchmark", "optimize", "run_inner_search", "construct_estimator"}:
+                      print("Forbidden during prediction:", module, name, flush=True)
+                      os._exit(91)
+          print("Prediction guard active", flush=True)
+          sys.setprofile(check)
+          ''', encoding="utf-8")
+
+
+          def sha(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+          def read(path):
+              text = path.read_text(encoding="utf-8-sig")
+              return json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
+
+
+          def table(path):
+              with path.open(encoding="utf-8-sig", newline="") as stream:
+                  return list(csv.DictReader(stream))
+
+
+          def write(path, rows):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open("w", encoding="utf-8-sig", newline="") as stream:
+                  writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+                  writer.writeheader()
+                  writer.writerows(rows)
+
+
+          def launch(config, reject=False):
+              name = config["project_name"]
+              path = Path("config") / (name + ".yaml")
+              dest = root / "result" / name
+              assert not path.exists() and not (dest / "prediction").exists()
+              path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
+              fingerprint = sha(path)
+              env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+              predict = config.get("purpose") == "predict"
+              if predict:
+                  env["PYTHONPATH"] = str(guard)
+              log = logs / (name + ".log")
+              first = log.with_suffix(".stdin.txt")
+              first.write_text(path.as_posix() + "\n", encoding="utf-8")
+              with first.open("rb") as stdin, log.open("wb") as out:
+                  cmd = [sys.executable, "-u", "predict.py" if predict else "yonod.py"]
+                  with subprocess.Popen(cmd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, env=env) as proc:
+                      log.with_suffix(".pid").write_text(str(proc.pid), encoding="ascii")
+                      try:
+                          code = proc.wait(timeout=600)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          raise
+              text = log.read_text(encoding="utf-8")
+              assert not predict or "Prediction guard active" in text
+              assert code == (1 if reject else 0) and "Traceback" not in text, text[-3000:]
+              assert sha(path) == fingerprint
+              if reject:
+                  assert not (dest / "prediction").exists() and "SMILES" in text and "reactant_smiles" in text
+              results["runs"].append(dict(name=name, config_sha256=fingerprint, exit_code=code, guarded=predict))
+              print("Checked", name, code, flush=True)
+              return dest
+
+
+          def spec(name, **params):
+              return dict(id=name, descriptor=name, mode="concat", params=params,
+                          lifecycle="fold_transform" if name == "ohe" else "static_descriptor",
+                          columns=["reactant_smiles", "category"] if name == "ohe" else ["reactant_smiles"])
+
+
+          def training(name, strict):
+              data = dict(path="./backup/ci-acceptance/样本.csv", sample_id_col="sample_id",
+                          column_roles=dict(label="yield", reactants=["reactant_smiles"], products=[],
+                                            others=[], conditions=[], categoricals=["reactant_smiles", "category"]),
+                          smiles_preprocessing=dict(mode="canonical"))
+              configs = [spec("morgan"), spec("ohe"), spec("rdkit2d"), spec("molmetalm"),
+                         spec("chemical_vae", backend="pytorch", device="cpu", batch_size=16,
+                              input_preprocessing="identity", output="z_mean_sample",
+                              model_manifest="./WEIGHTS/chemical_vae/zinc-37e96cd3bc8f9680/v5/conversion_manifest.json")]
+              output = "./result/" + name
+              hpo = dict(enabled=True, models=["rf"], sampler="tpe", seed=42, budget=dict(max_trials=2),
+                         objective=dict(metric="rmse", direction="minimize"),
+                         inner_cv=dict(n_splits=2, seed=42, shuffle=False),
+                         search_spaces=dict(rf=dict(parameters=dict(n_estimators=dict(type="int", low=2, high=4, step=2)))),
+                         final_model=dict(enabled=True, development_population_id="ci_smiles", budget=dict(max_trials=2)))
+              cfg = dict(schema_version="2.0", project_name=name, stage="benchmark" if strict else "all",
+                         dataset=data, descriptors=configs, models=["rf"], hpo=hpo,
+                         model_params=dict(rf=dict(estimator=dict(n_estimators=2, random_state=42))),
+                         artifacts=dict(output_dir=output + "/feature"),
+                         evaluation=dict(protocol="outer_kfold", n_splits=2, n_repeats=1, seed=42, shuffle=True),
+                         outputs=dict(root=output, report_formats=["html", "markdown"]))
+              if strict:
+                  cfg["benchmark"] = dict(task_state=dict(backend="sqlite", resumable=True))
+                  cfg["evaluation"] = dict(protocol="manifest_outer_cv", n_splits=2, n_repeats=1, seed=42,
+                                           grouping=dict(strategy="precomputed_column", group_column="group_key",
+                                                         max_group_fraction=0.8, protocol_label="ci_smiles"))
+              return cfg
+
+
+          def members(task, strict, key):
+              if strict:
+                  manifest = task / "docs" / "manifests" / "run_manifest.json"
+                  meta = [read(p) for p in sorted((task / "docs" / "folds").glob(key + "__rf__*.json"))]
+                  folds = [read(task / item["model_adapter_metadata"]["bundle_path"]) for item in meta]
+                  final = read(task / "final_models" / (key + "__rf") / "bundle.json")
+                  oof = pd.read_parquet(meta[0]["prediction_path"]).set_index("sample_id").y_pred.to_dict()
+                  folder = task
+              else:
+                  folder = task / "runs" / ("run_" + key + "-rf")
+                  manifest = folder / "run_manifest.yaml"
+                  folds = [read(p) for p in sorted((folder / "model_bundles").glob("repeat-*.yaml"))]
+                  final = read(folder / "model_bundles" / "final.yaml")
+                  oof = {r["sample_id"]: float(r["y_pred"]) for r in table(folder / "predictions.csv")
+                         if int(r["fold"]) == folds[0]["fold"]}
+              assert len(folds) == 2 and oof
+              for bundle in folds + [final]:
+                  assert bundle["smiles_preprocessing"] == read(manifest)["smiles_preprocessing"]
+                  assert sha(folder / bundle["model_path"]) == bundle["model_sha256"]
+              return manifest, folder, folds, final, oof
+
+
+          def ethanol_vector(task, folder, bundle, key, strict):
+              if key == "ohe":
+                  state = joblib.load(folder / bundle["ohe_state_path"] / "state.joblib")
+                  mol, category = state._encoder.categories_
+                  assert "CCO" in mol and not {"OCC", "C(C)O"}.intersection(mol)
+                  if bundle.get("purpose") == "final_model":
+                      assert {"CCO", "OCC", "C(C)O", "NA", "001"}.issubset(category)
+                  return np.r_[mol == "CCO", category == "CCO"].astype(float)
+              if strict:
+                  with np.load(task / "feature" / (key + ".npz"), allow_pickle=False) as data:
+                      matrix, ids = data["X_smiles"], data["sample_ids"]
+              else:
+                  base = next((task / "feature" / "features").glob(key + "-*")) / "data"
+                  matrix, ids = np.load(base / "matrix.npy"), np.load(base / "sample_ids.npy")
+              assert list(ids) == [r["sample_id"] for r in rows]
+              assert np.isfinite(matrix).all() and np.all(matrix[:6] == matrix[0])
+              signature = hashlib.sha256(matrix.tobytes()).hexdigest()
+              assert results.setdefault("matrices", {}).setdefault(key, signature) == signature
+              return matrix[0]
+
+
+          def replay(task, strict, key):
+              manifest, folder, folds, final, held = members(task, strict, key)
+              record = read(manifest)["smiles_preprocessing"]
+              assert record["rules"]["mode"] == "canonical" and record["rules"]["rdkit"]["version"] == rdkit.__version__
+              assert record["batch"]["audit_sha256"] == sha(task / "feature" / "docs" / "smiles_audit.csv")
+              for strategy in ("single_fold", "fold_mean", "final"):
+                  name = task.name + "_" + key + "_" + strategy
+                  out = "./result/" + name
+                  source = dict(run_manifest="./" + manifest.relative_to(root).as_posix(),
+                                descriptor=key, model="rf", strategy=strategy)
+                  if strategy == "single_fold":
+                      source.update(repeat=folds[0]["repeat"], fold=folds[0]["fold"])
+                      points = [{k: r[k] for k in ("category", "reactant_smiles", "sample_id")}
+                                for r in reversed(rows) if r["sample_id"] in held]
+                      expected = [held[p["sample_id"]] for p in points]
+                      count = 1
+                  else:
+                      points = [dict(category="CCO", reactant_smiles=v, sample_id=i)
+                                for i, v in zip(["001", "NA", "a,c"], ["C(C)O", " OCC ", "CCO"])]
+                      selected = folds if strategy == "fold_mean" else [final]
+                      values = []
+                      for member in selected:
+                          vec = ethanol_vector(task, folder, member, key, strict)
+                          estimator = joblib.load(folder / member["model_path"])
+                          values.append(estimator.predict(vec.reshape(1, -1))[0])
+                      expected = [float(np.mean(values))] * 3
+                      count = len(selected)
+                  if key != "ohe":
+                      for point in points:
+                          point.pop("category")
+                  csv_path = out + "/feature/prediction_input.csv"
+                  write(Path(csv_path), points)
+                  cfg = dict(schema_version="2.0", purpose="predict", project_name=name,
+                             input=dict(csv=csv_path, units={}), source=source, outputs=dict(root=out))
+                  dest = launch(cfg) / "prediction"
+                  m = read(dest / "run_manifest.yaml")
+                  assert m["member_count"] == m["expected_member_count"] == count
+                  assert m["smiles_preprocessing"]["rules_sha256"] == record["rules_sha256"]
+                  assert m["smiles_preprocessing"]["batch"]["audit_sha256"] == sha(dest / "smiles_audit.csv")
+                  for suffix in (".md", ".html"):
+                      assert "smiles_audit.csv" in (dest / ("report" + suffix)).read_text(encoding="utf-8")
+                  audit = table(dest / "smiles_audit.csv")
+                  assert [r["raw_value"] for r in audit] == [p["reactant_smiles"] for p in points]
+                  if strategy != "single_fold":
+                      assert {r["input_value"] for r in audit} == {"CCO"}
+                  actual = table(dest / "predictions.csv")
+                  assert [r["sample_id"] for r in actual] == [p["sample_id"] for p in points]
+                  error = float(np.max(abs(np.array([float(r["y_pred"]) for r in actual]) - expected)))
+                  assert error <= results["absolute_tolerance"]
+                  results["replays"].append(dict(name=name, members=count, rows=len(points), max_error=error))
+                  if strategy == "fold_mean" and key == "ohe":
+                      bad = name + "_invalid"
+                      cfg.update(project_name=bad, outputs=dict(root="./result/" + bad))
+                      cfg["input"]["csv"] = "./result/" + bad + "/feature/prediction_input.csv"
+                      points[1]["reactant_smiles"] = "NA"
+                      write(Path(cfg["input"]["csv"]), points)
+                      launch(cfg, reject=True)
+
+
+          def main():
+              assert Chem.MolToSmiles(Chem.MolFromSmiles("OCC")) == "CCO"
+              for i, row in enumerate(rows):
+                  row["sample_id"] = "NA" if i == 1 else f"{i + 1:03d}"
+                  row["category"] = ["CCO", "OCC", "C(C)O", "NA", "001", "002"][i % 6]
+                  row["group_key"] = f"{i // 2 + 1:03d}"
+                  if i < 6:
+                      row["reactant_smiles"] = ["CCO", "OCC", "C(C)O"][i % 3]
+              write(evidence / "样本.csv", rows)
+              for strict in (False, True):
+                  cfg = training("sm_s" if strict else "sm_o", strict)
+                  task = launch(cfg)
+                  report = "benchmark_report" if strict else "report"
+                  for suffix in (".md", ".html"):
+                      assert "smiles_audit.csv" in (task / "report" / (report + suffix)).read_text(encoding="utf-8")
+                  for item in cfg["descriptors"]:
+                      replay(task, strict, item["id"])
+              assert len(results["replays"]) == 30
+              results["status"] = "passed"
+
+
+          if __name__ == "__main__":
+              rows = table(root / "dataset" / "numeric_strict_smoke_fixture.csv")
+              try:
+                  main()
+              finally:
+                  (evidence / "smiles.json").write_text(
+                      json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+      run: |
+        $target = Join-Path $PWD.Path "_verify/ci_smiles.py"
+        [IO.File]::WriteAllText($target, $env:YONOD_SMILES_CHECK, [Text.UTF8Encoding]::new($false))
+    - name: Verify molecular inputs and saved member predictions (Bash)
+      if: runner.os != 'Windows'
+      shell: bash -el {0}
+      run: |
+        source "$(conda info --base)/etc/profile.d/conda.sh"
+        conda activate yonod
+        [ "$CONDA_DEFAULT_ENV" = "yonod" ]
+        python -u _verify/ci_smiles.py
+    - name: Verify molecular inputs and saved member predictions (PowerShell)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        (& conda "shell.powershell" "hook") | Out-String | Invoke-Expression
+        conda activate yonod
+        if ($env:CONDA_DEFAULT_ENV -ne "yonod") { throw "Conda yonod activation failed" }
+        python -u _verify/ci_smiles.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     - name: '[dependency] save dependency acceptance evidence'
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -6549,6 +6837,10 @@ jobs:
           backup/ci-acceptance/
           logs/
           result/example/
+          config/sm_*.yaml
+          result/sm_*/prediction/
+          result/sm_?/feature/docs/
+          result/sm_?/report/
         retention-days: 7
         if-no-files-found: warn
     env:

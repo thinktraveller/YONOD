@@ -285,7 +285,7 @@ Follow the displayed prompts in this order:
 
     - Use letters, numbers, `_` or `-`; existing configurations and nonempty task folders are protected from overwriting.
 
-2. Select the stable ID column.
+2. Press Enter to use `canonical`, or type `legacy` for a protocol that needs the original preparation rules. Then select the stable ID column.
 
     - It is used for record matching and excluded from the target and model inputs.
     - Then assign the target, reactants, product, other structures and numerical conditions.
@@ -352,6 +352,16 @@ Copy-Item example.yaml config\my_reaction.yaml
 - The original file is a two-fold, 12-record Morgan/RF smoke configuration with 10 trees; its settings are not research recommendations.
 - Launch your edited file through the same `yonod.py` prompt.
 
+### How YONOD reads molecular inputs
+
+The generator writes `dataset.smiles_preprocessing.mode` in [example.yaml](example.yaml) format. Only a completely omitted block selects `legacy` with a warning, as in the three teaching configurations. Null, empty or unknown settings fail validation. The `vjethbkm` MFP profile, `raw_csv_value` and paper protocols defined on original OHE text require `legacy`.
+
+In `canonical` mode, RDKit reads each declared molecular cell and writes isomeric canonical SMILES. For example, `CCO`, `OCC` and `C(C)O` give one encoding input and three distinct experimental rows. Dot-separated salts, charges, isotopes, atom maps and specified stereochemistry are retained. No desalting, neutralization, tautomer conversion, rearrangement of columns or change to fingerprint chirality settings is implied. Only categories explicitly assigned a molecular role use this conversion. Group IDs and ordinary categories keep their own meaning.
+
+- Use one complete SMILES per training-ready column. Keep empty optional components empty. Literal `NA` in a molecular column must parse as a molecule. Check the named file, row, sample and column if parsing or encoding fails. Unsupported characters or lengths in sequence encoders can still fail after canonicalization.
+- Keep the original CSV and the generator's mapping file with the prepared table. `feature/docs/smiles_audit.csv` records original cells, fragment positions, actual inputs and outcomes. Later revisions may use a hash-suffixed filename. The manifest records the exact file and digest. A prepared table without an original mapping can only document the submitted table.
+- `train` checks the input manifest and never regenerates descriptors. A verified static feature may be reused after a label correction. Regenerate incompatible features through `features` or `all` in a fresh task. The report shows overlap separately by column and ordered combination for the actual split. Overlap alone does not establish leakage.
+
 ### Predict with a saved model
 
 Activate `yonod` and run the following from the YONOD root in Linux Bash or Windows Conda PowerShell.
@@ -362,8 +372,10 @@ python -u generate_yaml_config.py
 
 1. Enter `predict` at the first prompt. Supply the completed training task directory or its run manifest, then select a descriptor and regressor. To try this with teaching data, first run the random-split example above and enter `result/example/random_split_test`.
 2. Select a model strategy and enter a new prediction task name. `fold_mean` averages the predictions of all expected folds across every repeat. It is the default when only fold models are available. `single_fold` uses the repeat and fold you specify. `final` uses a saved model fitted on the full development set. When both fold and final models are available, choose a strategy explicitly.
-3. Fill in `result/<task_name>/feature/prediction_input.csv`. Use the columns and input units listed in `prediction_fields.md` alongside it. Provide a distinct ID per row and all inputs required by the selected model, including product SMILES if used in training. Enter OHE categories as they appeared after training data preparation. The measured target column is optional and is ignored during inference.
-4. Run `python -u predict.py` and enter the generated `config/<task_name>.yaml` at the first prompt. Open `result/<task_name>/prediction/predictions.csv` for results in input row order. `run_manifest.yaml`, `report.html`, and `report.md` in the same directory record the model selection and the original target scale.
+3. Fill in `result/<task_name>/feature/prediction_input.csv`. Use the columns and input units listed in `prediction_fields.md` alongside it. Provide a distinct ID per row and all inputs required by the selected model, including product SMILES if used in training. Enter ordinary OHE categories as prepared during training. For molecular fields, provide one SMILES per template column. The measured target column is optional and is ignored during inference.
+4. Run `python -u predict.py` and enter the generated `config/<task_name>.yaml` at the first prompt. Open `result/<task_name>/prediction/predictions.csv` for results in input row order. `smiles_audit.csv` links the submitted cells to the inputs used. `run_manifest.yaml`, `report.html`, and `report.md` record the model selection, molecular policy and original target scale.
+
+Prediction restores the selected members' saved rules. A prediction YAML cannot override them. New feature manifests use version 2.1, ordinary training manifests 2.0, strict CV manifests 3 and model bundles v2. This also applies to new `legacy` runs. Historical v1 bundles require a matching old configuration, run manifest, runtime, assets and fitted state, including the successful task record for a strict fold. Keep the complete training directory. Missing evidence, mixed member policies or invalid inputs stop publication of the batch.
 
 The generator prepares or validates files. Run training and evaluation YAML through `yonod.py`, and prediction YAML through `predict.py`. If validation fails, check the reported column, sample ID, unit, model member, or runtime dependency. A successful result is protected from overwrite. Use a new task name for a separate batch.
 
@@ -606,7 +618,9 @@ The [external audit](example/external_test/audit/external_audit.json) is a requi
 
 - YAML `external_test.expected_sha256` fixes the external CSV version; `audit_manifest` selects the reviewed JSON and `audit_manifest_sha256` fixes its exact bytes. This keeps the external data and audit versions identifiable.
 - The audit records `candidate_source_sha256`, `physical_dataset_id`, the row count and `exact_canonical_overlap` for amine, acid and product. In this example the candidate source is the external CSV; a real audit may identify an upstream source instead.
-- Before execution, the adapter checks file existence, both YAML-pinned file hashes, required provenance/zero-overlap declarations, the declared row count and the source-ID prefix derived from `physical_dataset_id`. It does not recalculate canonical-structure intersections or establish that the source is experimentally independent.
+- The adapter checks both file hashes, provenance, zero-overlap declarations, row count and the source-ID prefix derived from `physical_dataset_id`. This teaching example uses `legacy`, which checks the declarations only.
+- For `canonical`, the audit JSON must map `amine`, `acid` and `product` to exact column names separately in `structure_columns.train` and `structure_columns.external`. All three independently recomputed intersections must match the declarations and be zero before fitting.
+- When the model omits a structure absent from the task CSV, supply an independent full structure CSV via the corresponding `structure_sources.train` or `structure_sources.external` object. Provide `path` relative to the audit JSON, `sha256`, `dataset_sha256` of the corresponding task CSV, `sample_id_col` and, for external records, `source_id_col`. Audit-only columns never enter the model.
 - Deleting this file prevents external-test validation. Changing overlap declarations just to pass validation is not an audit; a hash fixes a file version, not the truth of its claims.
 
 When changing training or external records, redo the actual structure/source audit, update the JSON and its hash, and update the external CSV hash in YAML. Calculate hashes with the Bash/PowerShell commands above, using the correct file paths. Do not copy this example's zero counts or artificial-source declarations into a real study. Keep the audit's limits with the results so an unreviewed data version or an unsupported independence claim is not mistaken for the reviewed test population.
