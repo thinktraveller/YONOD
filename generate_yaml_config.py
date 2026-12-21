@@ -940,64 +940,9 @@ def step2_orchestrate(df: pd.DataFrame) -> List[Dict]:
 # ==================== 步骤3: 生成规范数据集与非法输入排除报告 ====================
 
 def split_smiles(smiles_str: str) -> List[str]:
-    """
-    拆分包含多个SMILES的字符串
-
-    支持的分隔符: , ; 空格
-    优先级：逗号 > 分号 > 空格
-
-    注意：
-    - 点号 (.) 是 SMILES 标准的组分分隔符（用于离子对、溶剂化合物等），
-      不应被拆分，否则会破坏合法的多组分 SMILES 结构
-    - 方括号 [ ] 是 SMILES 原子标记符号（如 [Na+]），不会被去除
-
-    特殊处理：
-    - 拆分后的每个元素，如果首末均为引号（单引号或双引号），去除引号
-
-    Args:
-        smiles_str: SMILES字符串（可能包含多个分子）
-
-    Returns:
-        list: SMILES列表
-    """
-    # 去除首尾空白
-    smiles_str = smiles_str.strip()
-
-    # 注意：不再去除首尾方括号，因为方括号在 SMILES 中是原子标记符号（如 [Na+]），
-    # 去除会破坏离子型 SMILES 的结构（如 [O-].[Na+] 会被错误处理为 O-].[Na+）
-
-    # 按优先级尝试分隔符（移除点号以避免破坏离子型 SMILES）
-    separators = [',', ';', ' ']
-
-    for sep in separators:
-        if sep in smiles_str:
-            parts = [s.strip() for s in smiles_str.split(sep) if s.strip()]
-            # 过滤掉纯分隔符的残留（如空格分隔时可能有'.', ',', ';'残留）
-            parts = [p for p in parts if p not in ['.', ',', ';', ' ']]
-            if parts:  # 确保有有效部分
-                # 对每个元素去除引号（如果首末均为引号）
-                cleaned_parts = []
-                for part in parts:
-                    part = part.strip()
-                    # 检测并去除双引号
-                    if part.startswith('"') and part.endswith('"') and len(part) >= 2:
-                        part = part[1:-1]
-                    # 检测并去除单引号
-                    elif part.startswith("'") and part.endswith("'") and len(part) >= 2:
-                        part = part[1:-1]
-                    cleaned_parts.append(part.strip())
-                return cleaned_parts
-
-    # 无分隔符,单个SMILES（仍需处理引号）
-    single_smiles = smiles_str.strip()
-    # 检测并去除双引号
-    if single_smiles.startswith('"') and single_smiles.endswith('"') and len(single_smiles) >= 2:
-        single_smiles = single_smiles[1:-1]
-    # 检测并去除单引号
-    elif single_smiles.startswith("'") and single_smiles.endswith("'") and len(single_smiles) >= 2:
-        single_smiles = single_smiles[1:-1]
-
-    return [single_smiles.strip()]
+    """按旧向导的逗号、分号、空格优先级展开，保留点分隔盐。"""
+    from yonod.smiles.source import split_legacy_field
+    return split_legacy_field(smiles_str)
 
 
 def step3_1_generate_invalid_report(
@@ -2356,6 +2301,9 @@ def _prepare_prediction_files() -> int:
 
     text = [
         "# 预测输入字段", "", f"组合：{source.descriptor} × {source.model}。策略：{strategy}。", "",
+        f"分子处理采用训练时的 `{source.policy['mode']}`，依据为 `{source.policy['source']}`。",
+        "请按表中列名逐列填写，保留已展开的列。每个分子单元格只填一个完整 SMILES，点分隔盐写在同一格。",
+        "普通类别列保持原类别语义。预测 YAML 不能覆盖训练时的分子处理规则。", "",
         f"原始目标为 `{columns.target}`。单位：{columns.target_unit or '未声明'}。"
         f"数值尺度：{columns.target_scale or '未声明'}。预测输入可省略实测目标。", "",
         "| CSV 列 | 用途 | 输入单位 | 缺失策略 |", "| --- | --- | --- | --- |",

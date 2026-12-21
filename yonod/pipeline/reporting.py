@@ -77,7 +77,7 @@ def _validate_predictions(frame: pd.DataFrame, manifest: Mapping[str, Any]) -> N
     needed = {"sample_id", "repeat", "fold", "y_true", "y_pred"}
     if frame.empty or not needed.issubset(frame.columns):
         raise ReportServiceError(f"predictions.csv 必须包含非空列：{sorted(needed)}")
-    if frame[list(needed)].isna().any().any():
+    if frame[list(needed)].isna().any().any() or frame["sample_id"].astype(str).str.strip().eq("").any():
         raise ReportServiceError("predictions.csv 含缺失的身份或预测字段")
     numeric = frame[["y_true", "y_pred"]].apply(pd.to_numeric, errors="coerce")
     if not np.isfinite(numeric.to_numpy(dtype=float)).all():
@@ -362,19 +362,47 @@ def _configuration_context(config, snapshot_path, config_path=None):
     }
 
 
+def _molecular_sections(manifests: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """Render only saved facts. Report regeneration never re-parses the dataset."""
+    from yonod.benchmark.molecular_report import molecular_report
+    from yonod.smiles import digest
+
+    record = manifests[0].get("smiles_preprocessing")
+    if any(item.get("smiles_preprocessing") != record for item in manifests):
+        raise ReportServiceError("不同输入批次或处理规则的运行不能合并成一份报告")
+    if any(item.get("schema_version") == "2.0" for item in manifests) and (
+        not record or digest(record.get("rules")) != record.get("rules_sha256")
+        or digest(record.get("batch")) != record.get("batch_sha256")
+    ):
+        raise ReportServiceError("缺少新版分子处理记录或摘要不一致")
+    overlaps = []
+    for item in manifests:
+        numeric = [col["source"] for col in (item.get("numeric_contract") or {}).get("columns", [])]
+        for fold in item.get("structure_overlap") or []:
+            overlaps.append({
+                **fold, "descriptor": item["feature_id"], "models": [item["model"]],
+                "visible_columns": [*fold["visible_columns"], *numeric],
+                "non_molecular_columns": [*fold["non_molecular_columns"], *numeric],
+            })
+    return molecular_report({"smiles_preprocessing": record, "smiles_overlap": overlaps})
+
+
 def rebuild_schema2_report(run_dir: Path | str, *, output_root: Path | str | None = None, formats: Sequence[str] | None = None) -> ReportResult:
     run_dir = Path(run_dir).resolve()
     manifest_path = run_dir / "run_manifest.yaml"
     manifest = _load_yaml(manifest_path)
-    if manifest.get("kind") != "yonod_training_run" or manifest.get("schema_version") != "1.0" or manifest.get("status") != "complete":
-        raise ReportServiceError("仅可从 status=complete、schema=1.0 的 yonod_training_run 重建报告")
+    if manifest.get("kind") != "yonod_training_run" or manifest.get("schema_version") not in ("1.0", "2.0") or manifest.get("status") != "complete":
+        raise ReportServiceError("仅可从 status=complete、schema=1.0 或 2.0 的 yonod_training_run 重建报告")
     outputs = manifest.get("outputs")
     if not isinstance(outputs, Mapping): raise ReportServiceError("run_manifest.outputs 缺失")
     predictions_path, folds_path = _required_file(run_dir, outputs, "predictions"), _required_file(run_dir, outputs, "fold_metrics")
     source_path, effective_path = _required_file(run_dir, outputs, "source_config"), _required_file(run_dir, outputs, "effective_config")
     if manifest.get("source_config_sha256") != _sha256(source_path) or manifest.get("effective_config_sha256") != _sha256(effective_path):
         raise ReportServiceError("配置快照哈希不匹配，拒绝把已篡改运行渲染为可信报告")
-    predictions, folds = pd.read_csv(predictions_path), pd.read_csv(folds_path)
+    predictions = pd.read_csv(
+        predictions_path, dtype={"sample_id": "string"}, keep_default_na=False,
+    )
+    folds = pd.read_csv(folds_path)
     _validate_predictions(predictions, manifest)
     if folds.empty or not {"repeat", "fold"}.issubset(folds.columns): raise ReportServiceError("fold_metrics.csv 不完整")
     source = _load_yaml(source_path)
@@ -400,6 +428,7 @@ def rebuild_schema2_report(run_dir: Path | str, *, output_root: Path | str | Non
             pictures.append(picture)
         metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
         info = {"task_name": source.get("project_name", manifest["run_id"]), "project_folder": str(root), "csv_path": "<stored training result>", "n_samples": manifest.get("n_samples"), "label_col": manifest.get("label_column"), "n_combinations": 1, "run_id": manifest["run_id"], "artifact_id": manifest["artifact_id"], "split_identity": manifest["split_identity"], "model_request": manifest.get("model_request"), "dataset_citation": metadata.get("doi"), "dataset_url": metadata.get("source_url", metadata.get("repo_url")), "dataset_notes": metadata.get("notes", metadata.get("source_notes")), "numeric_audit_rows": _numeric_report_rows(run_dir, folds, manifest), "hpo_report": _hpo_report_rows(run_dir, predictions, folds, manifest), "diagnostic_rows": _diagnostic_rows(run_dir, predictions, folds, manifest)}
+        info["molecular_sections"] = _molecular_sections([manifest])
         info.update(_configuration_context(source, source_path))
         metrics = _metrics(predictions, folds, manifest)
         html_path = generate_report(metrics, info, staging, scatter_paths=pictures) if "html" in selected else None
@@ -446,7 +475,7 @@ def rebuild_schema2_summary_report(
     first_snapshot = None
     for run_dir in directories:
         manifest = _load_yaml(run_dir / "run_manifest.yaml")
-        if manifest.get("kind") != "yonod_training_run" or manifest.get("schema_version") != "1.0" or manifest.get("status") != "complete":
+        if manifest.get("kind") != "yonod_training_run" or manifest.get("schema_version") not in ("1.0", "2.0") or manifest.get("status") != "complete":
             raise ReportServiceError(f"仅可汇总已完成训练结果：{run_dir}")
         outputs = manifest.get("outputs")
         if not isinstance(outputs, Mapping):
@@ -457,7 +486,10 @@ def rebuild_schema2_summary_report(
         effective_path = _required_file(run_dir, outputs, "effective_config")
         if manifest.get("source_config_sha256") != _sha256(source_path) or manifest.get("effective_config_sha256") != _sha256(effective_path):
             raise ReportServiceError(f"配置快照哈希不匹配：{run_dir}")
-        predictions, folds = pd.read_csv(predictions_path), pd.read_csv(folds_path)
+        predictions = pd.read_csv(
+            predictions_path, dtype={"sample_id": "string"}, keep_default_na=False,
+        )
+        folds = pd.read_csv(folds_path)
         _validate_predictions(predictions, manifest)
         if folds.empty or not {"repeat", "fold"}.issubset(folds.columns):
             raise ReportServiceError(f"fold_metrics.csv 不完整：{run_dir}")
@@ -506,6 +538,7 @@ def rebuild_schema2_summary_report(
             "numeric_audit_rows": [row for (manifest, _, folds), run_dir in zip(records, directories) for row in _numeric_report_rows(run_dir, folds, manifest)],
             "diagnostic_rows": [row for (manifest, predictions, folds), run_dir in zip(records, directories) for row in _diagnostic_rows(run_dir, predictions, folds, manifest)],
         }
+        info["molecular_sections"] = _molecular_sections([item[0] for item in records])
         info.update(_configuration_context(source, first_snapshot, config_path))
         hpo_sections = [section for (manifest, predictions, folds), run_dir in zip(records, directories)
                         if (section := _hpo_report_rows(run_dir, predictions, folds, manifest)) is not None]

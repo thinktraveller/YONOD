@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from yonod.config.loader import ManifestDumper
 from yonod.pipeline.prediction import _sha256_file
 
 if TYPE_CHECKING:
@@ -43,14 +44,21 @@ def prediction_destination(config: LoadedPredictionConfig) -> Path:
 
 def _manifest(config: LoadedPredictionConfig, result: PredictionBatch, table_path: Path) -> dict[str, Any]:
     contract = result.members[0].inputs
+    record = result.smiles_batch.record
+    training = result.source.manifest.get("smiles_preprocessing")
     return {
-        "schema_version": "yonod_prediction_run/v1",
+        "schema_version": "yonod_prediction_run/v2",
+        "smiles_preprocessing": record,
+        "input_roles": {field.name: field.role for field in contract.fields},
         "status": "complete",
         "project_name": config.data["project_name"],
         "config": {"path": str(config.path), "sha256": config.sha256},
         "input": {"path": str(config.input_csv), "sha256": result.input_sha256, "rows": len(result.table),
                   "units": dict(config.data["input"].get("units") or {})},
         "source": {
+            "schema_version": result.source.manifest["schema_version"],
+            "training_rules_sha256": training["rules_sha256"] if training else None,
+            "training_batch_sha256": training["batch_sha256"] if training else None,
             "path": str(result.source.manifest_path),
             "sha256": result.source_manifest_sha256,
             "run_id": result.source.manifest["run_id"],
@@ -82,6 +90,9 @@ def _manifest(config: LoadedPredictionConfig, result: PredictionBatch, table_pat
 def _summary(manifest: dict[str, Any]) -> list[tuple[str, str]]:
     source = manifest["source"]
     target = manifest["target"]
+    record = manifest["smiles_preprocessing"]
+    rules, batch = record["rules"], record["batch"]
+    runtime = rules.get("rdkit") or {}
     selection = manifest["strategy"]
     if selection == "single_fold":
         member = manifest["members"][0]
@@ -92,6 +103,17 @@ def _summary(manifest: dict[str, Any]) -> list[tuple[str, str]]:
         ("协议", source["protocol"]),
         ("模型组合", f"{source['descriptor']} × {source['model']}"),
         ("预测策略", selection),
+        ("SMILES 预处理", rules["mode"] + " / " + record["source"]),
+        ("本批规则", rules["schema"] + " / " + rules["missing"]),
+        ("训练规则摘要", source["training_rules_sha256"] or "历史包未记录，原文和规范化过程不可核实"),
+        ("本批规则摘要", record["rules_sha256"]),
+        ("RDKit", runtime.get("version", "无分子列")),
+        ("RDKit 内容摘要", (runtime.get("content") or {}).get("sha256", "无分子列")),
+        ("本批审计", batch["audit_file"] + " / " + batch["audit_sha256"]),
+        ("实际分子列", "、".join(batch["columns"]) or "无"),
+        ("处理统计", "，".join(f"{k}={v}" for k, v in sorted(batch["statistics"].items()))),
+        ("适用范围", "仅处理训练声明的分子列，按样本 ID 保留每行。"
+                   + ("legacy 的规范值仅用作审计。" if rules["mode"] == "legacy" else "保留立体化学及全部片段。")),
         ("目标", target["name"]),
         ("目标单位", target["unit"] or "未声明"),
         ("目标尺度", target["scale"] or "未声明"),
@@ -110,7 +132,7 @@ def _write_reports(directory: Path, manifest: dict[str, Any], table: DataFrame) 
     markdown.extend(f"- {label}：{_markdown_cell(value)}" for label, value in summary)
     markdown.extend([
         "",
-        "[预测 CSV](predictions.csv) · [运行清单](run_manifest.yaml)",
+        "[预测 CSV](predictions.csv) · [分子输入审计](smiles_audit.csv) · [运行清单](run_manifest.yaml)",
         "",
         "| " + " | ".join(_markdown_cell(column) for column in table.columns) + " |",
         "| --- | ---: |",
@@ -146,7 +168,7 @@ td:last-child {{ text-align: right; font-variant-numeric: tabular-nums; }}
 <dl>
 {details}
 </dl>
-<p><a href="predictions.csv">预测 CSV</a> · <a href="run_manifest.yaml">运行清单</a></p>
+<p><a href="predictions.csv">预测 CSV</a> · <a href="smiles_audit.csv">分子输入审计</a> · <a href="run_manifest.yaml">运行清单</a></p>
 {table_html}
 </main>
 </body>
@@ -173,10 +195,12 @@ def publish_prediction(config: LoadedPredictionConfig, result: PredictionBatch) 
         staged.mkdir()
         table_path = staged / "predictions.csv"
         result.table.to_csv(table_path, index=False, encoding="utf-8", lineterminator="\n")
+        result.smiles_batch.write(staged)
         manifest = _manifest(config, result, table_path)
         _write_reports(staged, manifest, result.table)
         (staged / "run_manifest.yaml").write_text(
-            yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False), encoding="utf-8",
+            yaml.dump(manifest, Dumper=ManifestDumper,
+                      allow_unicode=True, sort_keys=False), encoding="utf-8",
         )
         prediction_destination(config)
         # The directory and complete manifest become visible together. A

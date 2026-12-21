@@ -10,6 +10,9 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping
 
+from yonod import smiles
+from yonod.provenance import ordinary_run_id
+from yonod.runtime_identity import runtime_identity
 from yonod.benchmark.layout import resolve_benchmark_output_layout
 from yonod.config.loader import LoadedPredictionConfig, load_yaml_mapping
 from yonod.pipeline.prediction import (
@@ -105,6 +108,17 @@ class PredictionSource:
     @property
     def strict(self) -> bool:
         return self.manifest_path.suffix == ".json"
+
+    @property
+    def historical(self) -> bool:
+        return self.manifest.get("schema_version") == (2 if self.strict else "1.0")
+
+    @property
+    def policy(self) -> dict[str, str]:
+        if self.historical:
+            return {"mode": "legacy", "source": "historical_legacy"}
+        record = self.manifest["smiles_preprocessing"]
+        return {"mode": record["rules"]["mode"], "source": record["source"]}
 
     @property
     def task_root(self) -> Path:
@@ -204,6 +218,51 @@ def discover_sources(path: Path | str) -> list[PredictionSource]:
         raise PredictionContractError(f"源训练运行清单格式无效：{candidate}（{exc}）") from exc
 
 
+def _check_source_policy(source: PredictionSource, dataset: Mapping[str, Any]) -> None:
+    """Establish the generation from mutually consistent evidence, before opening a model."""
+    manifest = source.manifest
+    version = manifest.get("schema_version")
+    if source.strict:
+        supported = type(version) is int and version in (2, 3)
+    else:
+        supported = version in ("1.0", "2.0")
+    if not supported:
+        _error(f"不支持的训练清单版本 {version!r}")
+    if source.historical:
+        if (any(key in manifest for key in ("smiles_preprocessing", "feature_source_columns", "molecular_columns",
+                                           "structure_overlap", "smiles_overlap", "source_config_snapshot")) or
+                "smiles_preprocessing" in dataset or "smiles_mapping" in dataset):
+            _error("历史版本与新版分子输入证据混用，拒绝降级")
+        return
+    record = manifest.get("smiles_preprocessing")
+    smiles.validate_record(record)
+    if (source.policy != smiles.resolve_policy(dataset)
+            or record["rules"]["roles"] != smiles.molecular_roles(dataset["column_roles"])
+            or record["batch"]["mapping_sha256"] != (dataset.get("smiles_mapping") or {}).get("sha256")
+            or record["batch"]["trace_origin"] == "prediction_input"):
+        _error("训练配置、分子角色与 smiles_preprocessing 不一致")
+    smiles.verify_audit(record, source.task_root / "feature" / "docs")
+
+
+def _check_run_id(source, config, spec, config_path):
+    manifest = source.manifest
+    hpo = (manifest.get("hpo") or {}).get("declaration")
+    runtime = manifest["runtime_identity"]
+    if hpo is not None:
+        runtime = runtime_identity(descriptors=[spec], models=[source.model], hpo=True, config_path=config_path)
+    run_id = ordinary_run_id(
+        version=manifest["schema_version"], smiles_preprocessing=manifest.get("smiles_preprocessing"),
+        feature_content_identity=manifest["feature_content_identity"], artifact_id=manifest["artifact_id"],
+        model=source.model, model_config=manifest["model_request"], label_identity=manifest["label_identity"],
+        split_identity=manifest["split_identity"], numeric_identity=manifest.get("numeric_identity"),
+        hpo_identity=hpo, runtime=runtime, diagnostic_request=(
+            manifest["diagnostics"]["request"] if "diagnostics" in (config.get("outputs") or {}) else None
+        ),
+    )
+    if manifest["run_id"] != run_id:
+        _error("普通运行身份与配置、模型或分子输入证据不符")
+
+
 def _ordinary_context(source: PredictionSource):
     manifest = source.manifest
     refs = manifest.get("outputs") or {}
@@ -212,6 +271,11 @@ def _ordinary_context(source: PredictionSource):
     config = _read(effective)
     raw_config = _read(src_path)
     dataset = config["dataset"]
+    if raw_config.get("dataset") != dataset:
+        _error("原始配置与生效配置的数据集声明不一致")
+    _check_source_policy(source, dataset)
+    if not source.historical and not isinstance(manifest.get("model_bundle_sha256"), dict):
+        _error("新版训练清单缺少模型包摘要")
     if dataset["column_roles"]["label"] != manifest["label_column"]:
         _error("源配置目标列与普通运行清单不一致")
     cv = manifest["evaluation"]
@@ -243,7 +307,7 @@ def _ordinary_context(source: PredictionSource):
     group_issue = "运行清单混入预期外模型包：" + ", ".join(invalid) if invalid else None
     target = _target_details(raw_config, src_path, manifest["label_column"])
     original_config = _ordinary_asset_config(source, effective)
-    return expected, listed, group_issue, final, dataset, target, original_config, (src_path, effective)
+    return expected, listed, group_issue, final, config, target, original_config, (src_path, effective)
 
 
 def _ordinary_asset_config(source: PredictionSource, effective: Path) -> Path:
@@ -273,12 +337,28 @@ def _target_details(config: Mapping[str, Any], path: Path, target: str) -> tuple
 def _strict_context(source: PredictionSource):
     import pandas as pd
 
-    from yonod.benchmark.config import _canonical_json
+    from yonod.benchmark.config import _canonical_json, _slug
     manifest = source.manifest
     config = manifest["benchmark_config"]
     if sha256(_canonical_json(config).encode("utf-8")).hexdigest() != manifest.get("config_hash"):
         _error("严格源运行的 benchmark_config 与 config_hash 不一致")
+    expected_id = f"{_slug(Path(config['dataset_path']).stem)}-{manifest['config_hash'][:12]}"
+    if manifest["run_id"] != expected_id or manifest["dataset_sha256"] != config["dataset_sha256"]:
+        _error("严格运行身份与数据、配置摘要不一致")
     layout = resolve_benchmark_output_layout(source.root)
+    snapshot = None
+    if source.historical:
+        _check_source_policy(source, config)
+        if "dataset_roles" in config or any("molecular_columns" in item for item in config["feature_sets"]):
+            _error("历史严格配置含新版分子输入字段")
+    else:
+        _check_values(manifest, {key: config[key] for key in ("smiles_preprocessing", "source_config_sha256")},
+                      "严格运行清单")
+        snapshot = _checked(source.root, manifest["source_config_snapshot"], manifest["source_config_sha256"])
+        dataset = _read(snapshot)["dataset"]
+        _check_values(dataset, {"column_roles": config["dataset_roles"], "sample_id_col": config["sample_id_col"]},
+                      "严格源配置")
+        _check_source_policy(source, dataset)
     split_path = _within(source.root, str((layout.manifests / "split_manifest.parquet").relative_to(source.root)))
     splits = pd.read_parquet(split_path, columns=["run_id", "split_id", "repeat", "fold"])
     if (splits.empty or set(splits.run_id) != {manifest.get("run_id")} or
@@ -311,8 +391,10 @@ def _strict_context(source: PredictionSource):
     original = manifest.get("source_config_path")
     original_path = Path(original).resolve() if isinstance(original, str) and Path(original).is_file() else None
     target_details = (None, None)
-    if original_path and manifest.get("source_config_sha256") == _sha256_file(original_path):
-        target_details = _target_details(_read(original_path), original_path, config["label_col"])
+    if snapshot:
+        target_details = _target_details(_read(snapshot), snapshot, config["label_col"])
+        if original_path and manifest["source_config_sha256"] != _sha256_file(original_path):
+            original_path = None
     return expected, splits.split_id.iloc[0], layout, final_list, final_issue, original_path, target_details, split_path
 
 
@@ -353,9 +435,24 @@ def _member_inputs(source, bundle, ohe, dataset, target_details) -> PredictionIn
         columns = ohe["columns"]
     if not isinstance(columns, list) or not columns or any(not isinstance(column, str) or not column for column in columns):
         _error("缺少可重放的原始输入列；不支持派生或外部预计算特征")
-    role_by_column = {name: key for key, values in roles.items() for name in values}
+    training_roles = bundle["dataset_roles"] if strict else dataset["column_roles"]
+    role_by_column = {name: role[:-1] for role, values in smiles.molecular_roles(training_roles).items() for name in values}
+    if not source.historical:
+        molecular = [name for name in columns if name in role_by_column]
+        if strict:
+            _check_values(bundle, {"dataset_roles": dataset["dataset_roles"]}, "严格模型包")
+            _check_values(spec, {"molecular_columns": molecular}, "严格模型包")
+            if ohe is not None:
+                _check_values(ohe, {"molecular_columns": molecular}, "严格 OHE 状态")
+        else:
+            _check_values(source.manifest, {"feature_source_columns": columns, "molecular_columns": molecular}, "普通运行清单")
+            _check_values(bundle, {"molecular_columns": molecular, "descriptor_source_columns": columns}, "普通模型包")
+        if ohe is None and molecular != columns:
+            _error("静态描述符含未声明的分子列")
+        if ohe is not None and not set(columns).issubset(set(molecular) | set(training_roles.get("categoricals") or [])):
+            _error("OHE 包含未声明的类别列")
     fields = [
-        PredictionField(name, "categorical" if ohe is not None else role_by_column.get(name, "molecule"))
+        PredictionField(name, role_by_column.get(name, "categorical" if ohe is not None else "molecule"))
         for name in columns
     ]
     for item in (bundle.get("numeric_contract") or {}).get("columns", []):
@@ -370,6 +467,14 @@ def _verify_member(source, bundle_path, bundle, dataset, target_details, config_
     spec = bundle.get("feature_spec")
     if not isinstance(spec, Mapping):
         _error("缺少可重放的描述符声明；不支持派生或外部预计算特征")
+    if source.historical:
+        if "smiles_preprocessing" in bundle or "molecular_columns" in bundle:
+            _error("历史模型包混入新版预处理证据")
+    else:
+        _check_values(bundle, {"smiles_preprocessing": source.manifest["smiles_preprocessing"]}, "模型包")
+    training_ids = bundle.get("train_sample_ids_sha256", bundle.get("train_sample_ids_hash"))
+    if not source.historical and not re.fullmatch(r"[0-9a-f]{64}", str(training_ids)):
+        _error("模型包缺少训练样本摘要")
     lifecycle = spec.get("kind") if source.strict else bundle.get("feature_lifecycle")
     accepted_lifecycles = {"fold_transform", "precomputed_descriptor" if source.strict else "static_descriptor"}
     if lifecycle not in accepted_lifecycles:
@@ -388,11 +493,13 @@ def _verify_member(source, bundle_path, bundle, dataset, target_details, config_
         directory = _within(source.root, bundle["ohe_state_path"], file=False)
         reference = str(directory.relative_to(source.root) / "metadata.json")
         metadata_sha = bundle.get("ohe_state_metadata_sha256")
-        if metadata_sha or source.strict or bundle.get("hpo"):
+        if metadata_sha or not source.historical or source.strict or bundle.get("hpo"):
             metadata_path = _checked(source.root, reference, metadata_sha)
         else:
             metadata_path = _within(source.root, reference)
         ohe = _read(metadata_path)
+        if training_ids and ohe.get("train_sample_ids_hash") != training_ids:
+            _error("OHE 状态与模型包的训练样本不一致")
         if ohe.get("output_dim") != bundle.get("descriptor_dim"):
             _error("OHE 元数据维度与该成员的描述符维度不一致")
         if repeat is None:
@@ -413,6 +520,8 @@ def _verify_member(source, bundle_path, bundle, dataset, target_details, config_
     if numeric is not None:
         path = _checked(source.root, bundle["numeric_state_path"], bundle.get("numeric_state_sha256"))
         state = _read(path)
+        if training_ids and state.get("fit_sample_ids_sha256") != "sha256:" + training_ids:
+            _error("数值状态与模型包的训练样本不一致")
         if state.get("contract") != numeric:
             _error("数值状态与模型包的源列和单位契约不一致")
         paths.append(path)
@@ -421,14 +530,16 @@ def _verify_member(source, bundle_path, bundle, dataset, target_details, config_
                        inputs, config_path, tuple(dict.fromkeys(paths)))
 
 
-def _ordinary_member(source, dataset, target, original, configs, repeat, fold, final=None):
+def _ordinary_member(source, config, target, original, configs, repeat, fold, final=None):
+    dataset = config["dataset"]
     reference = _FINAL_PATH if final is not None else f"model_bundles/repeat-{repeat:02d}-fold-{fold:02d}.yaml"
     manifest = source.manifest
     hashes = manifest.get("model_bundle_sha256")
     path = _checked(source.root, reference, (hashes or {}).get(reference)) if hashes is not None or manifest.get("hpo") else _within(source.root, reference)
     bundle = _read(path)
+    version = "v1" if source.historical else "v2"
     _check_values(bundle, {
-        "schema_version": "yonod_final_model_bundle/v1" if final is not None else "yonod_model_bundle/v1",
+        "schema_version": f"yonod_final_model_bundle/{version}" if final is not None else f"yonod_model_bundle/{version}",
         "run_id": manifest["run_id"], "model": source.model, "feature_artifact_id": manifest["artifact_id"],
         "feature_content_identity": manifest["feature_content_identity"], "numeric_contract": manifest.get("numeric_contract"),
     }, "普通模型包")
@@ -436,6 +547,23 @@ def _ordinary_member(source, dataset, target, original, configs, repeat, fold, f
         _error("缺少可重放的描述符声明；不支持派生或外部预计算特征")
     if bundle["feature_spec"].get("id") != source.descriptor:
         _error("普通模型包的描述符身份与源运行组合不一致")
+    _check_values(bundle, {"runtime_identity": manifest["runtime_identity"]}, "普通模型包")
+    _check_run_id(source, config, bundle["feature_spec"], original)
+    if not source.historical:
+        from yonod.pipeline.features import _normalise_specs, _resolve_static_inputs
+        specs = _normalise_specs(config if config.get("descriptors") else {
+            "dataset": dataset, "descriptors": [bundle["feature_spec"]],
+        })
+        found = [item for item in specs if item.id == source.descriptor]
+        if len(found) != 1 or found[0].to_dict() != bundle["feature_spec"]:
+            _error("模型包特征声明与训练配置不一致")
+        spec = found[0]
+        if spec.lifecycle == "static_descriptor":
+            columns, roles = _resolve_static_inputs(spec, dataset["column_roles"])
+        else:
+            columns, roles = list(spec.columns), None
+        _check_values(bundle, {"descriptor_source_columns": columns, "descriptor_roles": roles,
+                               "feature_lifecycle": spec.lifecycle}, "普通源列或角色")
     paths = configs
     if final is not None:
         _check_values(bundle, {"purpose": "final_model"}, "普通最终模型包")
@@ -458,6 +586,8 @@ def _strict_member(source, split, layout, original, target, split_path, repeat, 
         metadata_path = _within(source.root, str((layout.folds / suffix).relative_to(source.root)))
         metadata = _read(metadata_path)
         _check_values(metadata, {**identity, "split_id": split, "repeat": repeat, "fold": fold}, "严格折元数据")
+        if not source.historical:
+            _check_values(metadata, {"smiles_preprocessing": manifest["smiles_preprocessing"]}, "严格折元数据")
         _verify_strict_fold_state(layout, metadata_path, metadata)
         adapter = metadata.get("model_adapter_metadata")
         if not isinstance(adapter, Mapping) or not adapter.get("bundle_path"):
@@ -468,7 +598,9 @@ def _strict_member(source, split, layout, original, target, split_path, repeat, 
         paths += (source.root / "final_models" / "final_status.json",)
     bundle_path = _checked(source.root, adapter["bundle_path"], adapter.get("bundle_sha256"))
     bundle = _read(bundle_path)
-    _check_values(bundle, {**identity, "schema_version": "yonod_strict_model_bundle/v1" if final is None else "yonod_strict_final_model_bundle/v1"}, "严格模型包")
+    version = "v1" if source.historical else "v2"
+    prefix = "yonod_strict_model_bundle" if final is None else "yonod_strict_final_model_bundle"
+    _check_values(bundle, {**identity, "schema_version": f"{prefix}/{version}"}, "严格模型包")
     feature = next(item for item in config["feature_sets"] if item["name"] == source.descriptor)
     _check_values(bundle, {"feature_spec": feature}, "严格模型包")
     numeric = config.get("numeric_contract") or {}
@@ -499,13 +631,13 @@ def inspect_members(source: PredictionSource) -> MemberAvailability:
             def inspect_member(repeat, fold, final=None):
                 return _strict_member(source, split, layout, original, target, split_path, repeat, fold, final)
         else:
-            expected, listed, group_issue, final_info, dataset, target, original, paths = _ordinary_context(source)
+            expected, listed, group_issue, final_info, config, target, original, paths = _ordinary_context(source)
             final_issue = None
 
             def inspect_member(repeat, fold, final=None):
                 if final is None and listed[(repeat, fold)] != 1:
                     _error("清单未列出折模型" if listed[(repeat, fold)] == 0 else "清单重复列出折模型")
-                return _ordinary_member(source, dataset, target, original, paths, repeat, fold, final)
+                return _ordinary_member(source, config, target, original, paths, repeat, fold, final)
     except (KeyError, TypeError, ValueError, OSError, StopIteration) as exc:
         raise PredictionContractError(f"源运行契约不可用：{exc}") from exc
     folds = {}

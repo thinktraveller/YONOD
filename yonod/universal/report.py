@@ -1182,6 +1182,8 @@ def generate_report(
     body = (
         _section_intro(task_info, now)
         + _section_evaluation(task_info)
+        + (("<section><h2>分子输入与结构重叠</h2>" + task_info["molecular_sections"][0] + "</section>")
+           if task_info.get("molecular_sections") else "")
         + _section_numeric_audit(task_info)
         + _section_hpo(task_info)
         + diagnostic_section
@@ -1313,6 +1315,9 @@ def generate_markdown_report(
             lines.append("")
         if scope:
             lines += [scope, "", population_sd_note(), ""]
+
+    if task_info.get("molecular_sections"):
+        lines += ["## 分子输入与结构重叠", "", task_info["molecular_sections"][1], ""]
 
     numeric_rows = task_info.get("numeric_audit_rows") or []
     if numeric_rows:

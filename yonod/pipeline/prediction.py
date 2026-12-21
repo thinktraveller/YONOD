@@ -18,6 +18,7 @@ from yonod.descriptors.registry import normalise_feature_specs
 from yonod.features.numeric_conditions import NumericConditionsError, NumericConditionsTransformer
 from yonod.pipeline.features import _production_feature_computer
 from yonod.runtime_identity import RuntimeIdentityError, require_runtime_identity, runtime_identity
+from yonod import smiles
 
 
 class PredictionContractError(ValueError):
@@ -93,6 +94,51 @@ def _require_encodable_rows(frame, valid, identifiers) -> None:
         raise PredictionContractError("预测分子输入不可编码：" + "；".join(rows))
 
 
+def prepare_prediction_batch(source, inputs, raw: smiles.SourceCSV, frame: pd.DataFrame) -> smiles.SmilesBatch:
+    """Project the training rules onto this model's actual columns, once per batch."""
+    roles = {role + "s": [item.name for item in inputs.fields if item.role == role]
+             for role in ("reactant", "product", "other")}
+    record = source.manifest.get("smiles_preprocessing")
+    try:
+        return smiles.prepare_smiles(
+            raw, frame, id_col=inputs.id_column, roles=roles, policy=source.policy,
+            training_rules=record["rules"] if record else None, trace_origin="prediction_input",
+        )
+    except ValueError as exc:
+        raise PredictionContractError(f"预测分子输入未通过已保存预处理规则：{exc}") from exc
+
+
+def _checked_frame(root, bundle_path, bundle, frame, prepared_member, repeat, fold):
+    """Apply the same source preflight to direct DataFrame calls as to the CLI."""
+    if prepared_member is not None:
+        if prepared_member.bundle_path != bundle_path or _sha256_file(bundle_path) != prepared_member.bundle_sha256:
+            raise PredictionContractError("模型包在验证后发生变化")
+        return frame
+    from yonod.pipeline.prediction_sources import discover_sources, inspect_members
+
+    descriptor = bundle.get("descriptor") or bundle["feature_spec"].get("id")
+    candidates = [s for s in discover_sources(root) if (s.descriptor, s.model) == (descriptor, bundle["model"])]
+    if len(candidates) != 1:
+        raise PredictionContractError("模型包未唯一匹配已保存的训练运行")
+    source = candidates[0]
+    _, (member,) = inspect_members(source).select("final" if repeat is None else "single_fold", repeat, fold)
+    if member.bundle_path != bundle_path or _sha256_file(bundle_path) != member.bundle_sha256:
+        raise PredictionContractError("模型包与运行清单不一致")
+    if source.policy["mode"] == "legacy":
+        return frame
+    inputs = member.inputs
+    missing = [key for key in inputs.columns if key not in frame.columns]
+    if missing:
+        raise PredictionContractError("预测数据缺少列：" + ", ".join(missing))
+    values = frame.loc[:, inputs.columns].copy()
+    strings = values.fillna("").astype(str)
+    raw = smiles.SourceCSV(
+        Path("DataFrame"), "utf-8", smiles.digest(strings.values.tolist()), strings,
+        tuple(range(1, len(strings) + 1)), (),
+    )
+    return prepare_prediction_batch(source, inputs, raw, values).frame
+
+
 def _transform_ohe(transformer, frame, identifiers):
     if transformer.missing_policy == "error":
         for column in transformer.columns:
@@ -125,6 +171,7 @@ def predict_saved_fold(
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
     reject_invalid_components: bool = False,
+    _prepared_member=None,
 ) -> pd.DataFrame:
     """Predict from raw named columns using one immutable fold's fitted state.
 
@@ -137,7 +184,7 @@ def predict_saved_fold(
         run_dir, frame, bundle_reference=f"model_bundles/repeat-{repeat:02d}-fold-{fold:02d}.yaml",
         repeat=repeat, fold=fold, input_units=input_units,
         descriptor_config_path=descriptor_config_path,
-        reject_invalid_components=reject_invalid_components,
+        reject_invalid_components=reject_invalid_components, _prepared_member=_prepared_member,
     )
 
 
@@ -148,13 +195,14 @@ def predict_saved_final(
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
     reject_invalid_components: bool = False,
+    _prepared_member=None,
 ) -> pd.DataFrame:
     """Predict from the explicitly trained full-development final model."""
     return _predict_saved_ordinary(
         run_dir, frame, bundle_reference="model_bundles/final.yaml",
         repeat=None, fold=None, input_units=input_units,
         descriptor_config_path=descriptor_config_path,
-        reject_invalid_components=reject_invalid_components,
+        reject_invalid_components=reject_invalid_components, _prepared_member=_prepared_member,
     )
 
 
@@ -164,6 +212,7 @@ def _predict_saved_ordinary(
     input_units: Mapping[str, str] | None,
     descriptor_config_path: Path | str | None,
     reject_invalid_components: bool,
+    _prepared_member,
 ) -> pd.DataFrame:
     root = Path(run_dir).resolve()
     bundle_path = _within(root, bundle_reference)
@@ -175,13 +224,16 @@ def _predict_saved_ordinary(
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise PredictionContractError(f"无法读取预测契约：{exc}") from exc
-    expected_schema = "yonod_final_model_bundle/v1" if repeat is None else "yonod_model_bundle/v1"
+    if not isinstance(manifest, dict) or not isinstance(bundle, dict):
+        raise PredictionContractError("模型包或训练清单格式不正确")
+    _require_bundle_runtime(bundle, descriptor_config_path or config_path)
+    expected_prefix = "yonod_final_model_bundle/" if repeat is None else "yonod_model_bundle/"
+    expected_schema = expected_prefix + ("v2" if manifest.get("schema_version") == "2.0" else "v1")
     if not isinstance(bundle, dict) or bundle.get("schema_version") != expected_schema:
         raise PredictionContractError("模型包版本不受支持")
     if not isinstance(manifest, dict) or bundle.get("run_id") != manifest.get("run_id"):
         raise PredictionContractError("模型包与训练结果身份不一致")
-    _require_bundle_runtime(bundle, descriptor_config_path or config_path)
-    if manifest.get("hpo"):
+    if manifest.get("hpo") or manifest.get("schema_version") == "2.0":
         hashes = manifest.get("model_bundle_sha256")
         if not isinstance(hashes, Mapping) or _sha256_file(bundle_path) != hashes.get(bundle_reference):
             raise PredictionContractError("HPO 模型包与运行 manifest 哈希不匹配")
@@ -203,6 +255,7 @@ def _predict_saved_ordinary(
     if not sample_ids or any(not value.strip() for value in sample_ids) or len(set(sample_ids)) != len(sample_ids):
         raise PredictionContractError("预测 sample_id 必须唯一、非空")
 
+    frame = _checked_frame(root, bundle_path, bundle, frame, _prepared_member, repeat, fold)
     spec_raw = bundle.get("feature_spec")
     lifecycle = bundle.get("feature_lifecycle")
     if lifecycle == "fold_transform":
@@ -230,6 +283,7 @@ def _predict_saved_ordinary(
         matrix, valid, _ = _production_feature_computer(
             spec, frame, columns, roles, config_path=source,
             reject_invalid_components=reject_invalid_components,
+            smiles_preprocessing=bundle.get("smiles_preprocessing"),
         )
         _require_encodable_rows(frame, valid, sample_ids)
         descriptor = np.asarray(matrix, dtype=float)
@@ -281,6 +335,7 @@ def predict_saved_strict_fold(
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
     reject_invalid_components: bool = False,
+    _prepared_member=None,
     _purpose: str = "outer_fold",
 ) -> pd.DataFrame:
     """Load a strict HPO fold bundle and predict raw rows without refitting."""
@@ -331,13 +386,16 @@ def predict_saved_strict_fold(
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise PredictionContractError("严格模型包或折级元数据无效") from exc
-    expected_schema = "yonod_strict_final_model_bundle/v1" if _purpose == "final_model" else "yonod_strict_model_bundle/v1"
+    _require_bundle_runtime(bundle, descriptor_config_path)
+    if _purpose != "final_model":
+        run_manifest = json.loads((layout.manifests / "run_manifest.json").read_text(encoding="utf-8"))
+    prefix = "yonod_strict_final_model_bundle/" if _purpose == "final_model" else "yonod_strict_model_bundle/"
+    expected_schema = prefix + ("v2" if run_manifest.get("schema_version") == 3 else "v1")
     if bundle.get("schema_version") != expected_schema:
         raise PredictionContractError("严格模型包版本不受支持")
     identity = (bundle.get("run_id"), bundle.get("descriptor"), bundle.get("model"))
     if identity != (metadata.get("run_id"), descriptor, model):
         raise PredictionContractError("严格模型包与折级身份不一致")
-    _require_bundle_runtime(bundle, descriptor_config_path)
     if _purpose == "final_model":
         if bundle.get("purpose") != "final_model" or bundle.get("hpo", {}).get("study_id") != info["study"]["study_id"]:
             raise PredictionContractError("严格最终模型包与独立 study 不一致")
@@ -356,6 +414,10 @@ def predict_saved_strict_fold(
     sample_ids = frame[id_col].astype(str).tolist()
     if frame[id_col].isna().any() or len(set(sample_ids)) != len(sample_ids) or any(not item.strip() for item in sample_ids):
         raise PredictionContractError("预测 sample_id 必须非空且唯一")
+    frame = _checked_frame(
+        root, bundle_path, bundle, frame, _prepared_member,
+        None if _purpose == "final_model" else repeat, None if _purpose == "final_model" else fold,
+    )
     spec_raw = bundle.get("feature_spec")
     if not isinstance(spec_raw, Mapping):
         raise PredictionContractError("严格模型包缺少特征声明")
@@ -378,16 +440,13 @@ def predict_saved_strict_fold(
             "lifecycle": "static_descriptor", "mode": spec_raw.get("mode", "concat"),
             "columns": columns, "params": spec_raw.get("params", {}),
         }])[0]
-        roles = bundle.get("dataset_roles") or {}
-        smiles_roles = {
-            "reactant": list(roles.get("reactants", [])),
-            "product": list(roles.get("products", [])),
-            "other": list(roles.get("others", [])),
-        }
+        from yonod.benchmark.molecular_inputs import descriptor_roles
+        smiles_roles = descriptor_roles(bundle.get("dataset_roles") or {}, columns)
         matrix, valid, _ = _production_feature_computer(
             spec, frame, columns, smiles_roles,
             config_path=Path(descriptor_config_path) if descriptor_config_path is not None else bundle_path,
             reject_invalid_components=reject_invalid_components,
+            smiles_preprocessing=bundle.get("smiles_preprocessing"),
         )
         _require_encodable_rows(frame, valid, sample_ids)
         descriptor_matrix = np.asarray(matrix, dtype=float)
@@ -431,11 +490,12 @@ def predict_saved_strict_final(
     input_units: Mapping[str, str] | None = None,
     descriptor_config_path: Path | str | None = None,
     reject_invalid_components: bool = False,
+    _prepared_member=None,
 ) -> pd.DataFrame:
     """Load only an explicit full-development strict final model."""
     return predict_saved_strict_fold(
         task_root, frame, descriptor=descriptor, model=model, repeat=0, fold=0,
         input_units=input_units, descriptor_config_path=descriptor_config_path,
         reject_invalid_components=reject_invalid_components,
-        _purpose="final_model",
+        _purpose="final_model", _prepared_member=_prepared_member,
     )

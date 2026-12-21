@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass
-from hashlib import sha256
-from io import BytesIO, StringIO
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from yonod import smiles
 from yonod.config.loader import LoadedPredictionConfig
 from yonod.pipeline import prediction
 from yonod.pipeline.prediction import PredictionContractError, _sha256_file
@@ -28,59 +26,33 @@ class PredictionBatch:
     source_manifest_sha256: str
     members: tuple[SavedMember, ...]
     expected_member_count: int
+    smiles_batch: smiles.SmilesBatch
 
 
-def _prediction_input(path: Path, inputs: PredictionInputs) -> tuple[pd.DataFrame, str]:
-    raw = path.read_bytes()
-    stream = StringIO(raw.decode("utf-8-sig"), newline="")
-    reader = csv.reader(stream, strict=True)
-    line = 1
-    try:
-        header = next(reader, [])
-        if not header or any(not column.strip() for column in header):
-            raise PredictionContractError("预测 CSV 第 1 行必须有非空列名")
-        seen = set()
-        for column in header:
-            if column in seen:
-                raise PredictionContractError(f"预测 CSV 第 1 行重复列名：{column!r}")
-            seen.add(column)
-        missing = [column for column in inputs.columns if column not in seen]
-        if missing:
-            raise PredictionContractError("预测 CSV 缺少必需列：" + ", ".join(missing))
-        selected = [header.index(column) for column in inputs.columns]
-        lines = []
-        ids = {}
-        records = []
-        while True:
-            line = reader.line_num + 1
-            row = next(reader, None)
-            if row is None:
-                break
-            if len(row) != len(header):
-                raise PredictionContractError(f"预测 CSV 第 {line} 行含 {len(row)} 列，应有 {len(header)} 列")
-            identifier = row[selected[0]]
-            if not identifier.strip():
-                raise PredictionContractError(f"预测 CSV 第 {line} 行的样本 ID 为空")
-            if identifier in ids:
-                raise PredictionContractError(f"预测 CSV 第 {line} 行的样本 ID {identifier!r} 重复（首次见第 {ids[identifier]} 行）")
-            ids[identifier] = line
-            records.append([row[index] for index in selected])
-            lines.append(line)
-    except csv.Error as exc:
-        raise PredictionContractError(f"预测 CSV 第 {line} 行格式无效：{exc}") from exc
-    if not records:
+def _prediction_input(path: Path, inputs: PredictionInputs, source: PredictionSource) -> smiles.SmilesBatch:
+    """Read only the selected training-ready columns, retaining their literal CSV cells."""
+    raw = smiles.read_source(path, usecols=inputs.columns)
+    if raw.frame.empty:
         raise PredictionContractError("预测 CSV 没有样本行，请先填写模板")
-    frame = pd.DataFrame(records, columns=inputs.columns)
-    # Training reads molecule and categorical inputs with pandas' CSV missing
-    # markers. Numeric conditions and identifiers instead use the raw strings.
-    text_columns = [field.name for field in inputs.fields if field.role != "numeric"]
-    if text_columns:
-        text_frame = pd.read_csv(BytesIO(raw), encoding="utf-8-sig", usecols=text_columns, dtype=str)
-        if len(text_frame) != len(frame):
-            raise PredictionContractError("预测 CSV 的样本计数在列解析时不一致")
-        frame[text_columns] = text_frame[text_columns]
-    frame.attrs["prediction_csv_lines"] = lines
-    return frame, sha256(raw).hexdigest()
+    ids = {}
+    for line, identifier in zip(raw.lines, raw.frame[inputs.id_column]):
+        if not identifier.strip():
+            raise PredictionContractError(f"预测 CSV 第 {line} 行的样本 ID 为空")
+        if identifier in ids:
+            raise PredictionContractError(
+                f"预测 CSV 第 {line} 行的样本 ID {identifier!r} 重复（首次见第 {ids[identifier]} 行）"
+            )
+        ids[identifier] = line
+    frame = raw.frame.copy()
+    if source.policy["mode"] == "legacy":
+        text = [field.name for field in inputs.fields if field.role != "numeric"]
+        if text:
+            old = pd.read_csv(path, encoding="utf-8-sig", usecols=text, dtype=str)
+            if len(old) != len(frame) or _sha256_file(path) != raw.sha256:
+                raise PredictionContractError("预测 CSV 在读取期间发生变化")
+            frame[text] = old[text]
+    frame.attrs["prediction_csv_lines"] = list(raw.lines)
+    return prediction.prepare_prediction_batch(source, inputs, raw, frame)
 
 
 def _member_predictions(source, member, frame, units, ids) -> np.ndarray:
@@ -92,6 +64,7 @@ def _member_predictions(source, member, frame, units, ids) -> np.ndarray:
             "input_units": units,
             "descriptor_config_path": member.descriptor_config_path,
             "reject_invalid_components": True,
+            "_prepared_member": member,
         }
         if source.strict:
             kwargs.update(descriptor=source.descriptor, model=source.model)
@@ -121,7 +94,9 @@ def predict_rows(config: LoadedPredictionConfig) -> PredictionBatch:
     """Read and predict rows using only the fitted state of selected members."""
     source, strategy, members, manifest_hash = select_prediction_members(config)
     inputs = members[0].inputs
-    frame, input_hash = _prediction_input(config.input_csv, inputs)
+    batch = _prediction_input(config.input_csv, inputs, source)
+    frame = batch.frame
+    input_hash = batch.record["batch"]["submitted_sha256"]
     identifiers = frame[inputs.id_column].tolist()
     predictions = np.zeros(len(identifiers), dtype=float)
     for member in members:
@@ -134,4 +109,4 @@ def predict_rows(config: LoadedPredictionConfig) -> PredictionBatch:
         raise PredictionContractError("源训练清单在预测期间发生变化")
     prediction_column = "predicted_value" if inputs.id_column == "y_pred" else "y_pred"
     table = pd.DataFrame({inputs.id_column: identifiers, prediction_column: predictions})
-    return PredictionBatch(table, input_hash, strategy, source, manifest_hash, members, len(members))
+    return PredictionBatch(table, input_hash, strategy, source, manifest_hash, members, len(members), batch)
