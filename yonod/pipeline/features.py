@@ -246,8 +246,7 @@ def validate_feature_input(artifact, batch: smiles.SmilesBatch, columns: Sequenc
     current = batch.record
     if smiles.feature_binding(saved, columns) != smiles.feature_binding(current, columns):
         raise FeatureServiceError("特征包 smiles_preprocessing 规则、RDKit、原文或映射与数据不匹配")
-    if artifact.manifest["lifecycle"] != "derived":
-        smiles.verify_audit(saved, artifact.manifest_path.parents[2] / "docs")
+    smiles.verify_audit(saved, artifact.audit_dir)
 
 
 def _feature_identity(

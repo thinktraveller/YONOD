@@ -360,20 +360,37 @@ def _strict_context(source: PredictionSource):
                       "严格源配置")
         _check_source_policy(source, dataset)
     split_path = _within(source.root, str((layout.manifests / "split_manifest.parquet").relative_to(source.root)))
-    splits = pd.read_parquet(split_path, columns=["run_id", "split_id", "repeat", "fold"])
-    if (splits.empty or set(splits.run_id) != {manifest.get("run_id")} or
+    from yonod.splits.manifest import validate_split_manifest
+
+    splits = pd.read_parquet(split_path)
+    cv = config["cv"]
+    validate_split_manifest(
+        splits, n_splits=_positive_count(cv.get("n_splits"), "benchmark_config.cv.n_splits"),
+        n_repeats=_positive_count(cv.get("n_repeats"), "benchmark_config.cv.n_repeats"),
+    )
+    if (set(splits.run_id) != {manifest.get("run_id")} or
+            set(splits.dataset_sha256) != {manifest["dataset_sha256"]} or
             splits.split_id.nunique(dropna=False) != 1 or
             not isinstance(splits.split_id.iloc[0], str) or not splits.split_id.iloc[0]):
         _error("严格拆分清单的运行或切分身份不唯一")
-    if not all(splits[column].dtype.kind in "iu" for column in ("repeat", "fold")):
-        _error("严格拆分的重复号和折号必须是整数")
-    expected = tuple(sorted({(int(r), int(f)) for r, f in zip(splits.repeat, splits.fold)}))
-    cv = config["cv"]
-    counts = Counter(r for r, _ in expected)
-    if len(counts) != _positive_count(cv.get("n_repeats"), "benchmark_config.cv.n_repeats") or any(
-        count != _positive_count(cv.get("n_splits"), "benchmark_config.cv.n_splits") for count in counts.values()
-    ):
-        _error("严格拆分清单的成员与重复数、折数不一致")
+    # The split file has an independent row for every member and sample.
+    # Check the actual populations against the saved bundles, including fixed
+    # manifests whose repeat and fold identifiers need not start at one.
+    split = {}
+    for (repeat, fold), part in splits.groupby(["repeat", "fold"], sort=True):
+        ordered = part.sort_values("source_row_index")
+        if ordered.source_row_index.duplicated().any():
+            _error("严格拆分清单含重复源行号")
+        population = ordered.sample_id.astype(str)
+        membership = {"split_id": splits.split_id.iloc[0]}
+        for role in ("train", "valid"):
+            selected = population[ordered.role.eq(role)].tolist()
+            membership[f"n_{role}"] = len(selected)
+            membership[f"{role}_sample_ids_hash"] = smiles.digest(selected)
+        split[int(repeat), int(fold)] = membership
+    expected = tuple(split)
+    split[None, None] = {"train_sample_ids_sha256": smiles.digest(population.tolist()),
+                         "n_development_rows": len(population)}
     final_status = source.root / "final_models" / "final_status.json"
     final_list = []
     final_issue = None
@@ -395,7 +412,7 @@ def _strict_context(source: PredictionSource):
         target_details = _target_details(_read(snapshot), snapshot, config["label_col"])
         if original_path and manifest["source_config_sha256"] != _sha256_file(original_path):
             original_path = None
-    return expected, splits.split_id.iloc[0], layout, final_list, final_issue, original_path, target_details, split_path
+    return expected, split, layout, final_list, final_issue, original_path, target_details, split_path
 
 
 def _study_paths(root: Path, referenced: Mapping[str, Any], bundle: Mapping[str, Any]) -> tuple[Path, ...]:
@@ -585,7 +602,7 @@ def _strict_member(source, split, layout, original, target, split_path, repeat, 
         suffix = f"{source.descriptor}__{source.model}__r{repeat:02d}__f{fold:02d}.json"
         metadata_path = _within(source.root, str((layout.folds / suffix).relative_to(source.root)))
         metadata = _read(metadata_path)
-        _check_values(metadata, {**identity, "split_id": split, "repeat": repeat, "fold": fold}, "严格折元数据")
+        _check_values(metadata, {**identity, **split[repeat, fold], "repeat": repeat, "fold": fold}, "严格折元数据")
         if not source.historical:
             _check_values(metadata, {"smiles_preprocessing": manifest["smiles_preprocessing"]}, "严格折元数据")
         _verify_strict_fold_state(layout, metadata_path, metadata)
@@ -607,9 +624,11 @@ def _strict_member(source, split, layout, original, target, split_path, repeat, 
     expected_numeric = numeric if numeric.get("columns") else None
     _check_values(bundle, {"numeric_contract": expected_numeric}, "严格模型包")
     if final is None:
-        _check_values(bundle, {"repeat": repeat, "fold": fold}, "严格折包")
+        _check_values(bundle, {"repeat": repeat, "fold": fold,
+                               "train_sample_ids_hash": metadata["train_sample_ids_hash"]}, "严格折包")
     else:
-        _check_values(bundle, {"purpose": "final_model", "model_sha256": adapter["model_sha256"]}, "严格最终模型包")
+        _check_values(bundle, {**split[None, None], "purpose": "final_model",
+                               "model_sha256": adapter["model_sha256"]}, "严格最终模型包")
         paths += _study_paths(source.root, final, bundle)
     return _verify_member(source, bundle_path, bundle, config, target, original, repeat, fold, paths)
 

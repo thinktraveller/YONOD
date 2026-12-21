@@ -362,10 +362,10 @@ def _configuration_context(config, snapshot_path, config_path=None):
     }
 
 
-def _molecular_sections(manifests: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+def _molecular_sections(manifests: Sequence[Mapping[str, Any]], run_dirs: Sequence[Path]) -> tuple[str, str]:
     """Render only saved facts. Report regeneration never re-parses the dataset."""
     from yonod.benchmark.molecular_report import molecular_report
-    from yonod.smiles import digest
+    from yonod.smiles import digest, verify_audit
 
     record = manifests[0].get("smiles_preprocessing")
     if any(item.get("smiles_preprocessing") != record for item in manifests):
@@ -375,6 +375,12 @@ def _molecular_sections(manifests: Sequence[Mapping[str, Any]]) -> tuple[str, st
         or digest(record.get("batch")) != record.get("batch_sha256")
     ):
         raise ReportServiceError("缺少新版分子处理记录或摘要不一致")
+    if record:
+        for root in {directory.parent.parent for directory in run_dirs}:
+            try:
+                verify_audit(record, root / "feature" / "docs")
+            except (OSError, ValueError) as exc:
+                raise ReportServiceError(f"分子输入审计无法核验：{exc}") from exc
     overlaps = []
     for item in manifests:
         numeric = [col["source"] for col in (item.get("numeric_contract") or {}).get("columns", [])]
@@ -428,7 +434,7 @@ def rebuild_schema2_report(run_dir: Path | str, *, output_root: Path | str | Non
             pictures.append(picture)
         metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
         info = {"task_name": source.get("project_name", manifest["run_id"]), "project_folder": str(root), "csv_path": "<stored training result>", "n_samples": manifest.get("n_samples"), "label_col": manifest.get("label_column"), "n_combinations": 1, "run_id": manifest["run_id"], "artifact_id": manifest["artifact_id"], "split_identity": manifest["split_identity"], "model_request": manifest.get("model_request"), "dataset_citation": metadata.get("doi"), "dataset_url": metadata.get("source_url", metadata.get("repo_url")), "dataset_notes": metadata.get("notes", metadata.get("source_notes")), "numeric_audit_rows": _numeric_report_rows(run_dir, folds, manifest), "hpo_report": _hpo_report_rows(run_dir, predictions, folds, manifest), "diagnostic_rows": _diagnostic_rows(run_dir, predictions, folds, manifest)}
-        info["molecular_sections"] = _molecular_sections([manifest])
+        info["molecular_sections"] = _molecular_sections([manifest], [run_dir])
         info.update(_configuration_context(source, source_path))
         metrics = _metrics(predictions, folds, manifest)
         html_path = generate_report(metrics, info, staging, scatter_paths=pictures) if "html" in selected else None
@@ -538,7 +544,7 @@ def rebuild_schema2_summary_report(
             "numeric_audit_rows": [row for (manifest, _, folds), run_dir in zip(records, directories) for row in _numeric_report_rows(run_dir, folds, manifest)],
             "diagnostic_rows": [row for (manifest, predictions, folds), run_dir in zip(records, directories) for row in _diagnostic_rows(run_dir, predictions, folds, manifest)],
         }
-        info["molecular_sections"] = _molecular_sections([item[0] for item in records])
+        info["molecular_sections"] = _molecular_sections([item[0] for item in records], directories)
         info.update(_configuration_context(source, first_snapshot, config_path))
         hpo_sections = [section for (manifest, predictions, folds), run_dir in zip(records, directories)
                         if (section := _hpo_report_rows(run_dir, predictions, folds, manifest)) is not None]

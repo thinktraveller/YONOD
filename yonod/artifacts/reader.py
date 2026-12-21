@@ -44,6 +44,13 @@ class FeatureArtifact:
     valid_row_indices: np.ndarray
     diagnostics: Dict[str, Any] | None
 
+    @property
+    def audit_dir(self) -> Path:
+        """Derived packages can live outside the parent task, so carry their audit locally."""
+        if self.manifest["lifecycle"] == "derived":
+            return self.manifest_path.parent / "docs"
+        return self.manifest_path.parents[2] / "docs"
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -301,6 +308,7 @@ def publish_feature_artifact(
     metadata: Mapping[str, Any] | None = None,
     diagnostics: Mapping[str, Any] | None = None,
     smiles_preprocessing: Mapping[str, Any] | None = None,
+    parent_audit_dir: Path | None = None,
 ) -> Path:
     """Atomically publish a fresh portable package after re-reading it fully.
 
@@ -388,6 +396,19 @@ def publish_feature_artifact(
         }
         if smiles_preprocessing is not None:
             manifest["smiles_preprocessing"] = copy.deepcopy(dict(smiles_preprocessing))
+            if lifecycle == "derived":
+                from yonod.smiles import verify_audit
+
+                if parent_audit_dir is None:
+                    raise ArtifactReadError("派生产物必须保留父产物的分子审计")
+                try:
+                    verify_audit(smiles_preprocessing, parent_audit_dir)
+                    name = smiles_preprocessing["batch"]["audit_file"]
+                    (staging / "docs").mkdir()
+                    shutil.copyfile(parent_audit_dir / name, staging / "docs" / name)
+                    verify_audit(smiles_preprocessing, staging / "docs")
+                except (OSError, ValueError) as exc:
+                    raise ArtifactReadError(f"无法核验并保存父产物的分子审计：{exc}") from exc
         if diagnostics_payload is not None:
             manifest["files"]["diagnostics"] = record(diagnostics_path)
             manifest["diagnostics"] = {

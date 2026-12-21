@@ -546,6 +546,7 @@ def derive_features(operation_config_path: Path | str) -> DeriveResult:
                 column_structure=column_structure,
                 lifecycle="derived",
                 smiles_preprocessing=current.manifest.get("smiles_preprocessing"),
+                parent_audit_dir=current.audit_dir if "smiles_preprocessing" in current.manifest else None,
                 derived_from=derived_from,
                 metadata=_derived_metadata(current, declaration, operation_identity, config_metadata),
                 diagnostics=diagnostics,

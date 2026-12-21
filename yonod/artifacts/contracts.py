@@ -160,9 +160,10 @@ def validate_artifact_manifest(raw: Mapping[str, Any]) -> Dict[str, Any]:
     _reject_unknown(manifest, _TOP_LEVEL_KEYS, "产物 manifest")
     version = manifest.get("schema_version")
     if version == "2.1":
-        from yonod.smiles import digest
+        from yonod.smiles.rules import digest, RULE_SCHEMA
         record = _as_mapping(manifest.get("smiles_preprocessing"), "smiles_preprocessing")
         if (not isinstance(record.get("rules"), Mapping) or not isinstance(record.get("batch"), Mapping)
+                or record["rules"].get("schema") != RULE_SCHEMA
                 or record.get("rules_sha256") != digest(record["rules"])
                 or record.get("batch_sha256") != digest(record["batch"])):
             raise ArtifactContractError("smiles_preprocessing 规则或输入摘要不完整")
