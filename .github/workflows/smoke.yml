@@ -3946,14 +3946,18 @@ jobs:
           \            self.addCleanup(admission.stop)\n        self.addCleanup(self.temporary.cleanup)\n        self.spec\
           \ = FeatureSpec(\"morgan\", \"morgan\", \"static_descriptor\", (\"smiles\",), \"concat\", {})\n        self.frame\
           \ = pd.DataFrame({\"sample_id\": [\"s1\", \"s2\", \"s3\", \"s4\"], \"smiles\": [\"C\", \"CC\", \"CCC\", \"O\"]})\n\
-          \        self.ids = self.frame[\"sample_id\"].to_numpy(dtype=str)\n\n    def execute(self, computer=None, spec=None):\n\
-          \        return features._execute_one_feature(\n            spec=spec or self.spec, frame=self.frame, sample_ids=self.ids,\
-          \ roles={\"reactants\": [\"smiles\"]},\n            dataset_identity=\"sha256:stub-data\", artifacts_root=self.root\
-          \ / \"feature\", config_path=self.root / \"config.yaml\",\n            computer=computer or Mock(return_value=(np.ones((4,\
-          \ 2)), np.ones(4, dtype=bool))),\n        )\n\n    def test_selected_versions_only_and_no_unselected_hf_asset_access(self):\n\
-          \        with patch(\"yonod.descriptors.molmetalm_assets.validated_asset_identity\", side_effect=AssertionError(\"\
-          unselected HF was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_fisd_asset_identity\"\
-          , side_effect=AssertionError(\"unselected FISD was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity\"\
+          \        self.ids = self.frame[\"sample_id\"].to_numpy(dtype=str)\n        from yonod import smiles\n        data\
+          \ = self.root / \"inputs.csv\"\n        self.frame.to_csv(data, index=False, encoding=\"utf-8\")\n        self.batch\
+          \ = smiles.prepare_smiles(\n            smiles.read_source(data), self.frame, id_col=\"sample_id\", roles={\"reactants\"\
+          : [\"smiles\"]},\n            policy={\"mode\": \"canonical\", \"source\": \"explicit\"}, audit_dir=self.root /\
+          \ \"feature\" / \"docs\",\n        )\n\n    def execute(self, computer=None, spec=None):\n        return features._execute_one_feature(\n\
+          \            spec=spec or self.spec, frame=self.frame, sample_ids=self.ids, roles={\"reactants\": [\"smiles\"]},\n\
+          \            batch=self.batch, id_col=\"sample_id\", artifacts_root=self.root / \"feature\", config_path=self.root\
+          \ / \"config.yaml\",\n            computer=computer or Mock(return_value=(np.ones((4, 2)), np.ones(4, dtype=bool))),\n\
+          \        )\n\n    def test_selected_versions_only_and_no_unselected_hf_asset_access(self):\n        with patch(\"\
+          yonod.descriptors.molmetalm_assets.validated_asset_identity\", side_effect=AssertionError(\"unselected HF was touched\"\
+          )), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_fisd_asset_identity\", side_effect=AssertionError(\"\
+          unselected FISD was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity\"\
           , side_effect=AssertionError(\"unselected VAE was touched\")):\n            first = runtime_identity(descriptors=[\"\
           morgan\"], models=[\"rf\"])\n            self.assertNotIn(\"transformers\", first[\"packages\"])\n            self.assertNotIn(\"\
           lightgbm\", first[\"packages\"])\n            self.assertIn(\"rdkit-pypi\", first[\"packages\"])\n            self.versions.update({\"\
@@ -4026,14 +4030,18 @@ jobs:
           \            self.addCleanup(admission.stop)\n        self.addCleanup(self.temporary.cleanup)\n        self.spec\
           \ = FeatureSpec(\"morgan\", \"morgan\", \"static_descriptor\", (\"smiles\",), \"concat\", {})\n        self.frame\
           \ = pd.DataFrame({\"sample_id\": [\"s1\", \"s2\", \"s3\", \"s4\"], \"smiles\": [\"C\", \"CC\", \"CCC\", \"O\"]})\n\
-          \        self.ids = self.frame[\"sample_id\"].to_numpy(dtype=str)\n\n    def execute(self, computer=None, spec=None):\n\
-          \        return features._execute_one_feature(\n            spec=spec or self.spec, frame=self.frame, sample_ids=self.ids,\
-          \ roles={\"reactants\": [\"smiles\"]},\n            dataset_identity=\"sha256:stub-data\", artifacts_root=self.root\
-          \ / \"feature\", config_path=self.root / \"config.yaml\",\n            computer=computer or Mock(return_value=(np.ones((4,\
-          \ 2)), np.ones(4, dtype=bool))),\n        )\n\n    def test_selected_versions_only_and_no_unselected_hf_asset_access(self):\n\
-          \        with patch(\"yonod.descriptors.molmetalm_assets.validated_asset_identity\", side_effect=AssertionError(\"\
-          unselected HF was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_fisd_asset_identity\"\
-          , side_effect=AssertionError(\"unselected FISD was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity\"\
+          \        self.ids = self.frame[\"sample_id\"].to_numpy(dtype=str)\n        from yonod import smiles\n        data\
+          \ = self.root / \"inputs.csv\"\n        self.frame.to_csv(data, index=False, encoding=\"utf-8\")\n        self.batch\
+          \ = smiles.prepare_smiles(\n            smiles.read_source(data), self.frame, id_col=\"sample_id\", roles={\"reactants\"\
+          : [\"smiles\"]},\n            policy={\"mode\": \"canonical\", \"source\": \"explicit\"}, audit_dir=self.root /\
+          \ \"feature\" / \"docs\",\n        )\n\n    def execute(self, computer=None, spec=None):\n        return features._execute_one_feature(\n\
+          \            spec=spec or self.spec, frame=self.frame, sample_ids=self.ids, roles={\"reactants\": [\"smiles\"]},\n\
+          \            batch=self.batch, id_col=\"sample_id\", artifacts_root=self.root / \"feature\", config_path=self.root\
+          \ / \"config.yaml\",\n            computer=computer or Mock(return_value=(np.ones((4, 2)), np.ones(4, dtype=bool))),\n\
+          \        )\n\n    def test_selected_versions_only_and_no_unselected_hf_asset_access(self):\n        with patch(\"\
+          yonod.descriptors.molmetalm_assets.validated_asset_identity\", side_effect=AssertionError(\"unselected HF was touched\"\
+          )), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_fisd_asset_identity\", side_effect=AssertionError(\"\
+          unselected FISD was touched\")), \\\n             patch(\"yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity\"\
           , side_effect=AssertionError(\"unselected VAE was touched\")):\n            first = runtime_identity(descriptors=[\"\
           morgan\"], models=[\"rf\"])\n            self.assertNotIn(\"transformers\", first[\"packages\"])\n            self.assertNotIn(\"\
           lightgbm\", first[\"packages\"])\n            self.assertIn(\"rdkit-pypi\", first[\"packages\"])\n            self.versions.update({\"\
@@ -4143,11 +4151,11 @@ jobs:
                        patch.object(training, "_load_label_frame", side_effect=AssertionError("alignment reached")) as labels:
                       self.versions["rdkit"] = "new"
                       with self.assertRaisesRegex(training.TrainingServiceError, "原历史环境"):
-                          training._run_one_artifact(loaded, result.manifest_path, model="rf")
+                          training._run_one_artifact(loaded, result.manifest_path, model="rf", batch=self.batch)
                       labels.assert_not_called()
                       artifact.manifest["metadata"].pop("runtime_identity")
                       with self.assertRaisesRegex(training.TrainingServiceError, "缺少受支持的运行时身份"):
-                          training._run_one_artifact(loaded, result.manifest_path, model="rf")
+                          training._run_one_artifact(loaded, result.manifest_path, model="rf", batch=self.batch)
                       labels.assert_not_called()
 
               def test_hpo_study_identity_changes_with_related_versions_and_python(self):
@@ -4286,11 +4294,11 @@ jobs:
                        patch.object(training, "_load_label_frame", side_effect=AssertionError("alignment reached")) as labels:
                       self.versions["rdkit"] = "new"
                       with self.assertRaisesRegex(training.TrainingServiceError, "原历史环境"):
-                          training._run_one_artifact(loaded, result.manifest_path, model="rf")
+                          training._run_one_artifact(loaded, result.manifest_path, model="rf", batch=self.batch)
                       labels.assert_not_called()
                       artifact.manifest["metadata"].pop("runtime_identity")
                       with self.assertRaisesRegex(training.TrainingServiceError, "缺少受支持的运行时身份"):
-                          training._run_one_artifact(loaded, result.manifest_path, model="rf")
+                          training._run_one_artifact(loaded, result.manifest_path, model="rf", batch=self.batch)
                       labels.assert_not_called()
 
               def test_hpo_study_identity_changes_with_related_versions_and_python(self):
@@ -4375,12 +4383,12 @@ jobs:
                       observed.append(str(path))
                       return {"schema": "stub-approved-vae", "state": "fixed"}
                   artifact = SimpleNamespace(manifest={"lifecycle": "static_descriptor", "artifact_id": "stub", "feature_id": "vae",
-                                                       "metadata": {"feature_spec": spec}, "matrix": {"columns": {"names": ["x", "y"]}}},
+                                                       "metadata": {"feature_spec": spec, "molecular_columns": ["smiles"], "resolved_columns": ["smiles"]}, "matrix": {"columns": {"names": ["x", "y"]}}},
                                              matrix=np.ones((4, 2)))
                   resolved = ResolvedModelConfig("rf", {}, {}, {}, {}, {})
                   with patch("yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity", side_effect=admitted), \
                        patch.object(training, "artifact_content_identity", return_value="same-feature-content"):
-                      training._run_identity(artifact, model="rf", model_config=resolved, label_identity="labels", split_identity="split", config_path=config_path)
+                      training._run_identity(artifact, model="rf", model_config=resolved, smiles_preprocessing=self.batch.record, label_identity="labels", split_identity="split", config_path=config_path)
                       estimator = SimpleNamespace(fit=Mock())
                       def dump(_model, path, **_kwargs):
                           Path(path).write_bytes(b"owned-stub-model-not-a-pickle")
@@ -4391,22 +4399,26 @@ jobs:
                            patch.object(finalize.joblib, "dump", side_effect=dump):
                           finalize.fit_final_model(
                               artifact=artifact, config={"hpo": {"final_model": {"development_population_id": "stub"}}},
+                              smiles_preprocessing=self.batch.record,
                               aligned=self.frame, sample_ids=self.ids, labels=np.arange(4, dtype=float), numeric_contract={"columns": []},
                               model="rf", run_id="stub-run", staging=self.root / f"final-{index}", config_path=config_path,
                               search_audit={"purpose": "final_model", "constructor_parameters": {}},
                           )
                       compute = Mock(return_value=(np.ones((4, 2)), None, np.ones(4, dtype=bool)))
                       strict_config = SimpleNamespace(source_path=config_path, sample_id_col="sample_id", smiles_cols=("smiles",),
+                                                      raw={"dataset_roles": {"reactants": ["smiles"]}},
                                                       models=("rf",), feature_sets=({"name": "vae", "algorithm": "chemical_vae",
                                                                                     "kind": "precomputed_descriptor", "component_cols": ["smiles"],
                                                                                     "params": spec["params"]},))
                       with patch.object(benchmark_runner, "build_universal_features", compute):
-                          _materialized, failures = benchmark_runner._prepare_feature_artifacts(strict_config, self.frame, self.root / f"strict-{index}")
+                          _materialized, failures = benchmark_runner._prepare_feature_artifacts(
+                              strict_config, self.frame, self.root / f"strict-{index}", smiles_preprocessing=self.batch.record)
                           self.assertFalse(failures)
                       self.assertEqual(compute.call_args.kwargs["descriptor_config"]["model_manifest"], str(expected))
                       external_feature = ExternalFeatureSet("vae", "chemical_vae", ("smiles",), "concat", spec["params"])
                       with patch.object(frozen_external, "build_universal_features", compute):
-                          frozen_external._feature_matrix(self.frame, external_feature, config_path=config_path)
+                          frozen_external._feature_matrix(self.frame, external_feature, config_path=config_path,
+                                                           smiles_preprocessing=self.batch.record)
                       self.assertEqual(compute.call_args.kwargs["descriptor_config"]["model_manifest"], str(expected))
                   self.assertGreaterEqual(len(observed), 6)
 
@@ -4458,7 +4470,7 @@ jobs:
                   resolved = ResolvedModelConfig("rf", {}, {}, {}, {}, {})
                   with patch.object(training, "artifact_content_identity", return_value="same-feature-content"):
                       def identity():
-                          return training._run_identity(artifact, model="rf", model_config=resolved, label_identity="labels", split_identity="split")
+                          return training._run_identity(artifact, model="rf", model_config=resolved, smiles_preprocessing=self.batch.record, label_identity="labels", split_identity="split")
                       first = identity()
                       self.versions["torch"] = "unrelated"
                       self.assertEqual(first, identity())
@@ -4473,7 +4485,8 @@ jobs:
                                 outputs_root=self.root / "result", raw={})
                   strict = SimpleNamespace(**shared, descriptors=("morgan",), feature_sets=({"algorithm": "morgan", "name": "morgan", "params": {}},),
                                            grouping={}, cv={}, task_state={}, split_manifest_path=None)
-                  frozen = SimpleNamespace(**shared, external_path=data, audit_manifest_path=data, external_expected_sha256="external",
+                  frozen = SimpleNamespace(**shared, source_config_sha256="a" * 64,
+                                           external_path=data, audit_manifest_path=data, external_expected_sha256="external",
                                            audit_manifest_sha256="audit", external_sample_id_col="id", external_label_col="y",
                                            external_source_id_col="source", external_group_col
     - name: '[dependency] materialize verify_runtime_identity_20261115.py 3/5 (PowerShell)'
@@ -4494,12 +4507,12 @@ jobs:
                       observed.append(str(path))
                       return {"schema": "stub-approved-vae", "state": "fixed"}
                   artifact = SimpleNamespace(manifest={"lifecycle": "static_descriptor", "artifact_id": "stub", "feature_id": "vae",
-                                                       "metadata": {"feature_spec": spec}, "matrix": {"columns": {"names": ["x", "y"]}}},
+                                                       "metadata": {"feature_spec": spec, "molecular_columns": ["smiles"], "resolved_columns": ["smiles"]}, "matrix": {"columns": {"names": ["x", "y"]}}},
                                              matrix=np.ones((4, 2)))
                   resolved = ResolvedModelConfig("rf", {}, {}, {}, {}, {})
                   with patch("yonod.descriptors.trusted_assets.validated_chemical_vae_asset_identity", side_effect=admitted), \
                        patch.object(training, "artifact_content_identity", return_value="same-feature-content"):
-                      training._run_identity(artifact, model="rf", model_config=resolved, label_identity="labels", split_identity="split", config_path=config_path)
+                      training._run_identity(artifact, model="rf", model_config=resolved, smiles_preprocessing=self.batch.record, label_identity="labels", split_identity="split", config_path=config_path)
                       estimator = SimpleNamespace(fit=Mock())
                       def dump(_model, path, **_kwargs):
                           Path(path).write_bytes(b"owned-stub-model-not-a-pickle")
@@ -4510,22 +4523,26 @@ jobs:
                            patch.object(finalize.joblib, "dump", side_effect=dump):
                           finalize.fit_final_model(
                               artifact=artifact, config={"hpo": {"final_model": {"development_population_id": "stub"}}},
+                              smiles_preprocessing=self.batch.record,
                               aligned=self.frame, sample_ids=self.ids, labels=np.arange(4, dtype=float), numeric_contract={"columns": []},
                               model="rf", run_id="stub-run", staging=self.root / f"final-{index}", config_path=config_path,
                               search_audit={"purpose": "final_model", "constructor_parameters": {}},
                           )
                       compute = Mock(return_value=(np.ones((4, 2)), None, np.ones(4, dtype=bool)))
                       strict_config = SimpleNamespace(source_path=config_path, sample_id_col="sample_id", smiles_cols=("smiles",),
+                                                      raw={"dataset_roles": {"reactants": ["smiles"]}},
                                                       models=("rf",), feature_sets=({"name": "vae", "algorithm": "chemical_vae",
                                                                                     "kind": "precomputed_descriptor", "component_cols": ["smiles"],
                                                                                     "params": spec["params"]},))
                       with patch.object(benchmark_runner, "build_universal_features", compute):
-                          _materialized, failures = benchmark_runner._prepare_feature_artifacts(strict_config, self.frame, self.root / f"strict-{index}")
+                          _materialized, failures = benchmark_runner._prepare_feature_artifacts(
+                              strict_config, self.frame, self.root / f"strict-{index}", smiles_preprocessing=self.batch.record)
                           self.assertFalse(failures)
                       self.assertEqual(compute.call_args.kwargs["descriptor_config"]["model_manifest"], str(expected))
                       external_feature = ExternalFeatureSet("vae", "chemical_vae", ("smiles",), "concat", spec["params"])
                       with patch.object(frozen_external, "build_universal_features", compute):
-                          frozen_external._feature_matrix(self.frame, external_feature, config_path=config_path)
+                          frozen_external._feature_matrix(self.frame, external_feature, config_path=config_path,
+                                                           smiles_preprocessing=self.batch.record)
                       self.assertEqual(compute.call_args.kwargs["descriptor_config"]["model_manifest"], str(expected))
                   self.assertGreaterEqual(len(observed), 6)
 
@@ -4577,7 +4594,7 @@ jobs:
                   resolved = ResolvedModelConfig("rf", {}, {}, {}, {}, {})
                   with patch.object(training, "artifact_content_identity", return_value="same-feature-content"):
                       def identity():
-                          return training._run_identity(artifact, model="rf", model_config=resolved, label_identity="labels", split_identity="split")
+                          return training._run_identity(artifact, model="rf", model_config=resolved, smiles_preprocessing=self.batch.record, label_identity="labels", split_identity="split")
                       first = identity()
                       self.versions["torch"] = "unrelated"
                       self.assertEqual(first, identity())
@@ -4592,7 +4609,8 @@ jobs:
                                 outputs_root=self.root / "result", raw={})
                   strict = SimpleNamespace(**shared, descriptors=("morgan",), feature_sets=({"algorithm": "morgan", "name": "morgan", "params": {}},),
                                            grouping={}, cv={}, task_state={}, split_manifest_path=None)
-                  frozen = SimpleNamespace(**shared, external_path=data, audit_manifest_path=data, external_expected_sha256="external",
+                  frozen = SimpleNamespace(**shared, source_config_sha256="a" * 64,
+                                           external_path=data, audit_manifest_path=data, external_expected_sha256="external",
                                            audit_manifest_sha256="audit", external_sample_id_col="id", external_label_col="y",
                                            external_source_id_col="source", external_group_col
     - name: '[dependency] materialize verify_runtime_identity_20261115.py 4/5 (Bash)'
@@ -4607,11 +4625,18 @@ jobs:
         YONOD_CI_CHUNK: |-
           ="group", external_column_map={}, seed=42,
                                            feature_sets=(ExternalFeatureSet("morgan", "morgan", ("smiles",), "concat", {}),))
-                  first = BenchmarkConfig.normalized_for_hash(strict, "dataset-sha")
-                  external_first = FrozenExternalTestConfig.normalized_for_hash(frozen, {})
+                  strict.raw = {"smiles_policy": {"mode": "canonical", "source": "explicit"},
+                                "source_config_sha256": frozen.source_config_sha256,
+                                "dataset_roles": self.batch.record["rules"]["roles"], "outputs": {"diagnostics": {}}}
+                  population = {"smiles_preprocessing": self.batch.record, "external_smiles_preprocessing": self.batch.record}
+                  first = BenchmarkConfig.normalized_for_hash(strict, "dataset-sha", smiles_preprocessing=self.batch.record)
+                  external_first = FrozenExternalTestConfig.normalized_for_hash(frozen, population)
+                  self.assertEqual(first["smiles_preprocessing"], self.batch.record)
+                  self.assertEqual(external_first["external_smiles_preprocessing"], self.batch.record)
                   self.versions["scikit-learn"] = "changed"
-                  self.assertNotEqual(first, BenchmarkConfig.normalized_for_hash(strict, "dataset-sha"))
-                  self.assertNotEqual(external_first, FrozenExternalTestConfig.normalized_for_hash(frozen, {}))
+                  self.assertNotEqual(first, BenchmarkConfig.normalized_for_hash(
+                      strict, "dataset-sha", smiles_preprocessing=self.batch.record))
+                  self.assertNotEqual(external_first, FrozenExternalTestConfig.normalized_for_hash(frozen, population))
                   self.assertEqual(first["dataset_path"], str(data))
                   self.assertEqual(first["outputs_root"], str(shared["outputs_root"]))
 
@@ -4639,75 +4664,7 @@ jobs:
                                patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute, \
                                patch.object(prediction.OHEFeature, "load", side_effect=AssertionError("OHE loaded")) as ohe:
                               with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
-                                  prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
-                              load.assert_not_called(); compute.assert_not_called(); ohe.assert_not_called()
-                          self.versions.clear()
-
-              def test_prediction_rejects_missing_identity_and_final_before_loading(self):
-                  for final in [False, True]:
-                      with self.subTest(final=final):
-                          root = self.write_prediction_fixture(final=final, saved_runtime=False)
-                          with patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load:
-                              with self.assertRaisesRegex(prediction.PredictionContractError, "缺少受支持的运行时身份"):
-                                  if final:
-                                      prediction.predict_saved_final(root, self.frame)
-                                  else:
-                                      prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
-                              load.assert_not_called()
-
-              def test_prediction_rejects_changed_hf_assets_before_deserialization(self):
-                  admitted = {"content": "approved-a"}
-                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", side_effect=lambda *_a, **_k: dict(admitted)):
-                      root = self.write_prediction_fixture()
-                      path = root / "model_bundles" / "repeat-01-fold-01.yaml"
-                      bundle = yaml.safe_load(path.read_text(encoding="utf-8"))
-                      bundle["feature_spec"] = {"descriptor": "molmetalm"}
-                      bundle["runtime_identity"] = runtime_identity(descriptors=[bundle["feature_spec"]], models=["rf"])
-                      path.write_text(yaml.safe_dump(bundle), encoding="utf-8")
-                      admitted["content"] = "approved-b"
-                      with patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load, \
-                           patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute:
-                          with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
-                              prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
-                          load.assert_not_called(); compute.assert_not_called()
-
-              def test_molmetalm_preprocessing_policy_changes_feature_identity_only_for_mol(self):
-                  spec = FeatureSpec("mol", "molmetalm", "static_descriptor", ("smiles",), "concat", {})
-                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", return_value={"content": "same-approved-asset"}):
-                      with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "raw-smiles/v0"):
-                          unrelated = runtime_identity(descriptors=["morgan"], models=["rf"])
-                          first = self.execute(spec=spec)
-                          self.assertEqual(first.status, "ready")
-                          self.assertEqual(self.execute(spec=spec).status, "reused")
-                      with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "character-spaced-smiles/v1"):
-                          changed = self.execute(spec=spec)
-                          self.assertEqual(changed.status, "ready")
-                          self.assertNotEqual(first.feature_identity, changed.feature_identity)
-                          self.assertEqual(unrelated, runtime_identity(descriptors=["morgan"], models=["rf"]))
-                          default_length = runtime_identity(descriptors=["molmetalm"])
-                          shorter = runtime_identity(descriptors=[{"descriptor": "molmetalm", "params": {"max_length": 128}}])
-                          self.assertNotEqual(default_length, shorter)
-                          self.assertEqual(default_length["descriptors"]["molmetalm"]["input_max_length"], 512)
-                          self.assertEqual(shorter["descriptors"]["molmetalm"]["input_max_length"], 128)
-
-              def test_saved_mol_model_rejects_changed_or_missing_preprocessing_policy_before_loading(self):
-                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", return_value={"content": "same-approved-asset"}):
-                      for missing in [False, True]:
-                          with self.subTest(missing_policy=missing):
-                              root = self.write_prediction_fixture()
-                              path = root / "model_bundles" / "repeat-01-fold-01.yaml"
-                              bundle = yaml.safe_load(path.read_text(encoding="utf-8"))
-                              bundle["feature_spec"] = {"descriptor": "molmetalm"}
-                              with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "raw-smiles/v0"):
-                                  bundle["runtime_identity"] = runtime_identity(descriptors=[bundle["feature_spec"]], models=["rf"])
-                              if missing:
-                                  bundle["runtime_identity"]["descriptors"]["molmetalm"].pop("input_preprocessing_policy")
-                              path.write_text(yaml.safe_dump(bundle), encoding="utf-8")
-                              with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "character-spaced-smiles/v1"), \
-                                   patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load, \
-                                   patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute:
-                                  with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
-                                      prediction.predic
+                                  prediction.predic
     - name: '[dependency] materialize verify_runtime_identity_20261115.py 4/5 (PowerShell)'
       if: runner.os == 'Windows'
       shell: pwsh
@@ -4721,11 +4678,18 @@ jobs:
         YONOD_CI_CHUNK: |-
           ="group", external_column_map={}, seed=42,
                                            feature_sets=(ExternalFeatureSet("morgan", "morgan", ("smiles",), "concat", {}),))
-                  first = BenchmarkConfig.normalized_for_hash(strict, "dataset-sha")
-                  external_first = FrozenExternalTestConfig.normalized_for_hash(frozen, {})
+                  strict.raw = {"smiles_policy": {"mode": "canonical", "source": "explicit"},
+                                "source_config_sha256": frozen.source_config_sha256,
+                                "dataset_roles": self.batch.record["rules"]["roles"], "outputs": {"diagnostics": {}}}
+                  population = {"smiles_preprocessing": self.batch.record, "external_smiles_preprocessing": self.batch.record}
+                  first = BenchmarkConfig.normalized_for_hash(strict, "dataset-sha", smiles_preprocessing=self.batch.record)
+                  external_first = FrozenExternalTestConfig.normalized_for_hash(frozen, population)
+                  self.assertEqual(first["smiles_preprocessing"], self.batch.record)
+                  self.assertEqual(external_first["external_smiles_preprocessing"], self.batch.record)
                   self.versions["scikit-learn"] = "changed"
-                  self.assertNotEqual(first, BenchmarkConfig.normalized_for_hash(strict, "dataset-sha"))
-                  self.assertNotEqual(external_first, FrozenExternalTestConfig.normalized_for_hash(frozen, {}))
+                  self.assertNotEqual(first, BenchmarkConfig.normalized_for_hash(
+                      strict, "dataset-sha", smiles_preprocessing=self.batch.record))
+                  self.assertNotEqual(external_first, FrozenExternalTestConfig.normalized_for_hash(frozen, population))
                   self.assertEqual(first["dataset_path"], str(data))
                   self.assertEqual(first["outputs_root"], str(shared["outputs_root"]))
 
@@ -4753,7 +4717,18 @@ jobs:
                                patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute, \
                                patch.object(prediction.OHEFeature, "load", side_effect=AssertionError("OHE loaded")) as ohe:
                               with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
-                                  prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
+                                  prediction.predic
+    - name: '[dependency] materialize verify_runtime_identity_20261115.py 5/5 (Bash)'
+      if: runner.os != 'Windows'
+      shell: bash -el {0}
+      run: |
+        source "$(conda info --base)/etc/profile.d/conda.sh"
+        conda activate yonod
+        [ "$CONDA_DEFAULT_ENV" = "yonod" ]
+        python -c "import os,hashlib; from pathlib import Path; p=Path('_verify/verify_runtime_identity_20261115.py'); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(p.read_bytes()+os.environ['YONOD_CI_CHUNK'].encode('utf-8')); assert hashlib.sha256(p.read_bytes()).hexdigest() == '7c154fb2370745de2691e9c8c8cb127fb19019a5a0f573d1a8b05e64b80e33fd', 'Materialized program SHA mismatch'"
+      env:
+        YONOD_CI_CHUNK: |
+          t_saved_fold(root, self.frame, repeat=1, fold=1)
                               load.assert_not_called(); compute.assert_not_called(); ohe.assert_not_called()
                           self.versions.clear()
 
@@ -4821,18 +4796,7 @@ jobs:
                                    patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load, \
                                    patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute:
                                   with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
-                                      prediction.predic
-    - name: '[dependency] materialize verify_runtime_identity_20261115.py 5/5 (Bash)'
-      if: runner.os != 'Windows'
-      shell: bash -el {0}
-      run: |
-        source "$(conda info --base)/etc/profile.d/conda.sh"
-        conda activate yonod
-        [ "$CONDA_DEFAULT_ENV" = "yonod" ]
-        python -c "import os,hashlib; from pathlib import Path; p=Path('_verify/verify_runtime_identity_20261115.py'); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(p.read_bytes()+os.environ['YONOD_CI_CHUNK'].encode('utf-8')); assert hashlib.sha256(p.read_bytes()).hexdigest() == '3d0ea3f67d8a9d9f6a1d4fb5fe2f3f2c77ffe8325500005054c9f6fafbfe62b3', 'Materialized program SHA mismatch'"
-      env:
-        YONOD_CI_CHUNK: |
-          t_saved_fold(root, self.frame, repeat=1, fold=1)
+                                      prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
                                   load.assert_not_called(); compute.assert_not_called()
 
               def test_strict_prediction_rejects_identity_before_joblib(self):
@@ -4875,11 +4839,79 @@ jobs:
         (& conda "shell.powershell" "hook") | Out-String | Invoke-Expression
         conda activate yonod
         if ($env:CONDA_DEFAULT_ENV -ne "yonod") { throw "Conda yonod activation failed" }
-        python -c "import os,hashlib; from pathlib import Path; p=Path('_verify/verify_runtime_identity_20261115.py'); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(p.read_bytes()+os.environ['YONOD_CI_CHUNK'].encode('utf-8')); assert hashlib.sha256(p.read_bytes()).hexdigest() == '3d0ea3f67d8a9d9f6a1d4fb5fe2f3f2c77ffe8325500005054c9f6fafbfe62b3', 'Materialized program SHA mismatch'"
+        python -c "import os,hashlib; from pathlib import Path; p=Path('_verify/verify_runtime_identity_20261115.py'); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(p.read_bytes()+os.environ['YONOD_CI_CHUNK'].encode('utf-8')); assert hashlib.sha256(p.read_bytes()).hexdigest() == '7c154fb2370745de2691e9c8c8cb127fb19019a5a0f573d1a8b05e64b80e33fd', 'Materialized program SHA mismatch'"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       env:
         YONOD_CI_CHUNK: |
           t_saved_fold(root, self.frame, repeat=1, fold=1)
+                              load.assert_not_called(); compute.assert_not_called(); ohe.assert_not_called()
+                          self.versions.clear()
+
+              def test_prediction_rejects_missing_identity_and_final_before_loading(self):
+                  for final in [False, True]:
+                      with self.subTest(final=final):
+                          root = self.write_prediction_fixture(final=final, saved_runtime=False)
+                          with patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load:
+                              with self.assertRaisesRegex(prediction.PredictionContractError, "缺少受支持的运行时身份"):
+                                  if final:
+                                      prediction.predict_saved_final(root, self.frame)
+                                  else:
+                                      prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
+                              load.assert_not_called()
+
+              def test_prediction_rejects_changed_hf_assets_before_deserialization(self):
+                  admitted = {"content": "approved-a"}
+                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", side_effect=lambda *_a, **_k: dict(admitted)):
+                      root = self.write_prediction_fixture()
+                      path = root / "model_bundles" / "repeat-01-fold-01.yaml"
+                      bundle = yaml.safe_load(path.read_text(encoding="utf-8"))
+                      bundle["feature_spec"] = {"descriptor": "molmetalm"}
+                      bundle["runtime_identity"] = runtime_identity(descriptors=[bundle["feature_spec"]], models=["rf"])
+                      path.write_text(yaml.safe_dump(bundle), encoding="utf-8")
+                      admitted["content"] = "approved-b"
+                      with patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load, \
+                           patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute:
+                          with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
+                              prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
+                          load.assert_not_called(); compute.assert_not_called()
+
+              def test_molmetalm_preprocessing_policy_changes_feature_identity_only_for_mol(self):
+                  spec = FeatureSpec("mol", "molmetalm", "static_descriptor", ("smiles",), "concat", {})
+                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", return_value={"content": "same-approved-asset"}):
+                      with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "raw-smiles/v0"):
+                          unrelated = runtime_identity(descriptors=["morgan"], models=["rf"])
+                          first = self.execute(spec=spec)
+                          self.assertEqual(first.status, "ready")
+                          self.assertEqual(self.execute(spec=spec).status, "reused")
+                      with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "character-spaced-smiles/v1"):
+                          changed = self.execute(spec=spec)
+                          self.assertEqual(changed.status, "ready")
+                          self.assertNotEqual(first.feature_identity, changed.feature_identity)
+                          self.assertEqual(unrelated, runtime_identity(descriptors=["morgan"], models=["rf"]))
+                          default_length = runtime_identity(descriptors=["molmetalm"])
+                          shorter = runtime_identity(descriptors=[{"descriptor": "molmetalm", "params": {"max_length": 128}}])
+                          self.assertNotEqual(default_length, shorter)
+                          self.assertEqual(default_length["descriptors"]["molmetalm"]["input_max_length"], 512)
+                          self.assertEqual(shorter["descriptors"]["molmetalm"]["input_max_length"], 128)
+
+              def test_saved_mol_model_rejects_changed_or_missing_preprocessing_policy_before_loading(self):
+                  with patch("yonod.descriptors.molmetalm_assets.validated_asset_identity", return_value={"content": "same-approved-asset"}):
+                      for missing in [False, True]:
+                          with self.subTest(missing_policy=missing):
+                              root = self.write_prediction_fixture()
+                              path = root / "model_bundles" / "repeat-01-fold-01.yaml"
+                              bundle = yaml.safe_load(path.read_text(encoding="utf-8"))
+                              bundle["feature_spec"] = {"descriptor": "molmetalm"}
+                              with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "raw-smiles/v0"):
+                                  bundle["runtime_identity"] = runtime_identity(descriptors=[bundle["feature_spec"]], models=["rf"])
+                              if missing:
+                                  bundle["runtime_identity"]["descriptors"]["molmetalm"].pop("input_preprocessing_policy")
+                              path.write_text(yaml.safe_dump(bundle), encoding="utf-8")
+                              with patch("yonod.descriptors.molmetalm_assets.INPUT_PREPROCESSING_POLICY", "character-spaced-smiles/v1"), \
+                                   patch.object(prediction.joblib, "load", side_effect=AssertionError("joblib loaded")) as load, \
+                                   patch.object(prediction, "_production_feature_computer", side_effect=AssertionError("descriptor computed")) as compute:
+                                  with self.assertRaisesRegex(prediction.PredictionContractError, "原历史环境"):
+                                      prediction.predict_saved_fold(root, self.frame, repeat=1, fold=1)
                                   load.assert_not_called(); compute.assert_not_called()
 
               def test_strict_prediction_rejects_identity_before_joblib(self):
@@ -6589,7 +6621,7 @@ jobs:
                   writer.writerows(rows)
 
 
-          def launch(config, reject=False):
+          def launch(config, reject=(), *, control=False):
               name = config["project_name"]
               path = Path("config") / (name + ".yaml")
               dest = root / "result" / name
@@ -6617,8 +6649,9 @@ jobs:
               assert code == (1 if reject else 0) and "Traceback" not in text, text[-3000:]
               assert sha(path) == fingerprint
               if reject:
-                  assert not (dest / "prediction").exists() and "SMILES" in text and "reactant_smiles" in text
-              results["runs"].append(dict(name=name, config_sha256=fingerprint, exit_code=code, guarded=predict))
+                  assert not (dest / "prediction").exists() and all(key in text for key in reject), text[-2000:]
+              target = results.setdefault("controls" if control else "runs", [])
+              target.append(dict(name=name, config_sha256=fingerprint, exit_code=code, guarded=predict))
               print("Checked", name, code, flush=True)
               return dest
 
@@ -6757,7 +6790,91 @@ jobs:
                       cfg["input"]["csv"] = "./result/" + bad + "/feature/prediction_input.csv"
                       points[1]["reactant_smiles"] = "NA"
                       write(Path(cfg["input"]["csv"]), points)
-                      launch(cfg, reject=True)
+                      launch(cfg, reject=("SMILES", "reactant_smiles"))
+
+
+          def legacy(strict):
+              comparisons = []
+              for explicit in (False, True):
+                  name = ("sm_ls" if strict else "sm_lo") + ("e" if explicit else "i")
+                  cfg = training(name, strict)
+                  cfg["descriptors"] = [spec("ohe")]
+                  cfg.pop("hpo")
+                  if explicit:
+                      cfg["dataset"]["smiles_preprocessing"]["mode"] = "legacy"
+                  else:
+                      cfg["dataset"].pop("smiles_preprocessing")
+                  task = launch(cfg, control=True)
+                  manifest = (task / "docs" / "manifests" / "run_manifest.json" if strict
+                              else task / "runs" / "run_ohe-rf" / "run_manifest.yaml")
+                  metadata = read(manifest)
+                  record = metadata.pop("smiles_preprocessing")
+                  assert record["source"] == ("explicit" if explicit else "implicit_legacy")
+                  assert record["rules"]["mode"] == "legacy"
+                  audit_path = task / "feature" / "docs" / "smiles_audit.csv"
+                  assert record["batch"]["audit_sha256"] == sha(audit_path)
+                  audit = table(audit_path)
+                  assert [r["input_value"] for r in audit] == [r["reactant_smiles"] for r in rows]
+                  source = dict(run_manifest="./" + manifest.relative_to(root).as_posix(),
+                                descriptor="ohe", model="rf", strategy="fold_mean")
+                  points = [{k: row[k] for k in ("sample_id", "category", "reactant_smiles")} for row in rows[:3]]
+                  for broken in (False, True):
+                      run = name + ("_missing" if broken else "_replay")
+                      out = "./result/" + run
+                      csv_path = out + "/feature/prediction_input.csv"
+                      write(Path(csv_path), points)
+                      pred = dict(schema_version="2.0", purpose="predict", project_name=run,
+                                  input=dict(csv=csv_path, units={}), source=source, outputs=dict(root=out))
+                      if broken:
+                          original = manifest.read_bytes()
+                          try:
+                              manifest.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+                              launch(pred, reject=("smiles_preprocessing",), control=True)
+                          finally:
+                              manifest.write_bytes(original)
+                          continue
+                      dest = launch(pred, control=True) / "prediction"
+                      meta = read(dest / "run_manifest.yaml")
+                      assert meta["member_count"] == meta["expected_member_count"] == 2
+                      assert meta["smiles_preprocessing"]["rules_sha256"] == record["rules_sha256"]
+                      assert [r["input_value"] for r in table(dest / "smiles_audit.csv")] == ["CCO", "OCC", "C(C)O"]
+                      values = table(dest / "predictions.csv")
+                      assert [r["sample_id"] for r in values] == [r["sample_id"] for r in points]
+                      comparisons.append((audit, record["rules_sha256"], [float(r["y_pred"]) for r in values]))
+              assert comparisons[0] == comparisons[1]
+
+
+          def external(overlap):
+              name = "sm_ext_repeat" if overlap else "sm_ext"
+              cfg = read(root / "config" / "example" / "external_test" / "run.yaml")
+              cfg["project_name"] = name
+              cfg["outputs"]["root"] = "./result/" + name
+              cfg["artifacts"]["output_dir"] = cfg["outputs"]["root"] + "/feature"
+              cfg["dataset"].update(path="./example/external_test/dataset/train.csv",
+                                    smiles_preprocessing=dict(mode="canonical"))
+              section = cfg["evaluation"]["external_test"]
+              audit = read(root / "example" / "external_test" / "audit" / "external_audit.json")
+              train = dict(amine="amine_smiles", acid="acid_smiles", product="product_smiles")
+              audit["structure_columns"] = dict(train=train, external={k: section["column_map"][v] for k, v in train.items()})
+              data = table(root / "example" / "external_test" / "dataset" / "external.csv")
+              if overlap:
+                  data[0]["external_amine"] = "NC"  # Equivalent to CN in the development data.
+              path = evidence / (name + ".csv")
+              write(path, data)
+              audit["candidate_source_sha256"] = sha(path)
+              declaration = path.with_suffix(".json")
+              declaration.write_text(json.dumps(audit), encoding="utf-8")
+              section.update(path="./" + path.relative_to(root).as_posix(), expected_sha256=sha(path),
+                             audit_manifest="./" + declaration.relative_to(root).as_posix(),
+                             audit_manifest_sha256=sha(declaration))
+              task = launch(cfg, reject=("canonical overlap", "'amine': 1") if overlap else (), control=True)
+              files = list((task / "docs" / "predictions").glob("*.parquet"))
+              if overlap:
+                  assert not files
+              else:
+                  dual = read(task / "docs" / "manifests" / "dual_population_manifest.json")
+                  assert dual["structure_audit"]["computed"] == dict.fromkeys(train, 0)
+                  assert len(files) == 1 and len(pd.read_parquet(files[0])) == 6
 
 
           def main():
@@ -6769,6 +6886,10 @@ jobs:
                   if i < 6:
                       row["reactant_smiles"] = ["CCO", "OCC", "C(C)O"][i % 3]
               write(evidence / "样本.csv", rows)
+              for strict in (False, True):
+                  legacy(strict)
+              for overlap in (False, True):
+                  external(overlap)
               for strict in (False, True):
                   cfg = training("sm_s" if strict else "sm_o", strict)
                   task = launch(cfg)
