@@ -246,7 +246,7 @@ Run the commands below from the project root, where `yonod.py` and `generate_yam
 - Structure columns need valid SMILES text, not molecular drawings or reagent names.
 - Each row should be one record, with a stable, nonempty, unique ID.
 - IDs such as `record-001` stay stable through CSV readers.
-- Automatic type inference can change ambiguous values such as `001` or `NA`; the generator rejects them when that would happen.
+- The generator preserves IDs such as `001` and `NA` as text. Check the exported CSV for changes made by spreadsheet software before saving.
 
 - Check the reference value's meaning and unit.
 - Yield, conversion, LC area ratio and selectivity are different targets.
@@ -358,7 +358,7 @@ The generator writes `dataset.smiles_preprocessing.mode` in [example.yaml](examp
 
 In `canonical` mode, RDKit reads each declared molecular cell and writes isomeric canonical SMILES. For example, `CCO`, `OCC` and `C(C)O` give one encoding input and three distinct experimental rows. Dot-separated salts, charges, isotopes, atom maps and specified stereochemistry are retained. No desalting, neutralization, tautomer conversion, rearrangement of columns or change to fingerprint chirality settings is implied. Only categories explicitly assigned a molecular role use this conversion. Group IDs and ordinary categories keep their own meaning.
 
-- Use one complete SMILES per training-ready column. Keep empty optional components empty. Literal `NA` in a molecular column must parse as a molecule. Check the named file, row, sample and column if parsing or encoding fails. Unsupported characters or lengths in sequence encoders can still fail after canonicalization.
+- Use one complete SMILES per training-ready column. Keep empty optional components empty. In `canonical` mode, literal `NA` in a molecular column must parse as a molecule. Check the named file, row, sample and column if parsing or encoding fails. Unsupported characters or lengths in sequence encoders can still fail after canonicalization.
 - Keep the original CSV and the generator's mapping file with the prepared table. `feature/docs/smiles_audit.csv` records original cells, fragment positions, actual inputs and outcomes. Later revisions may use a hash-suffixed filename. The manifest records the exact file and digest. A prepared table without an original mapping can only document the submitted table.
 - `train` checks the input manifest and never regenerates descriptors. A verified static feature may be reused after a label correction. Regenerate incompatible features through `features` or `all` in a fresh task. The report shows overlap separately by column and ordered combination for the actual split. Overlap alone does not establish leakage.
 
@@ -658,70 +658,72 @@ Here `candidate_source_sha256` identifies the external CSV because the artificia
 ### Read example.yaml line by line
 
 - [example.yaml](example.yaml) is the sole complete YAML specification.
-- The table explains every active, nonblank line in the current 104-line file by its full field path.
+- The table lists each active field by line number and full path in the current file.
 - YAML indentation assigns children to their parent; `-` starts a list item, `[]` is an empty list, `{}` an empty mapping, `null` a null value, and `true`/`false` Boolean values.
 - Use spaces, not tabs.
 - Line numbers refer to this checkout and change if the specification is edited.
 
 | Line | Full field path | Meaning and what you can change |
 | --- | --- | --- |
-| 8 | `schema_version` | `"2.0"`; keep the schema version supported by the loader. |
-| 9 | `project_name` | Task name; replace with a unique name and matching isolated output paths. |
-| 10 | `stage` | `all`; choose `features`, `train`, `all` or `benchmark` for the required route. |
-| 12 | `dataset` | Container for the input table and column contracts. |
-| 13 | `dataset.path` | Fixture CSV path; replace with your input CSV. |
-| 14 | `dataset.sample_id_col` | Stable, nonempty, unique record-ID column. |
-| 15 | `dataset.column_roles` | Container assigning columns their purposes. |
-| 16 | `dataset.column_roles.label` | Numerical reference target; required for training/scoring. |
-| 17 | `dataset.column_roles.reactants` | Reactant structure column list. |
-| 18 | `dataset.column_roles.products` | Product structure column list; empty in this fixture. |
-| 19 | `dataset.column_roles.others` | Other molecular structure columns; empty here. |
-| 20 | `dataset.column_roles.conditions` | Ordered numerical condition columns; empty here. |
-| 21 | `dataset.column_roles.categoricals` | Categorical input columns, for an explicitly selected encoding. |
-| 27 | `dataset.numeric_conditions` | Container for numerical preprocessing declarations. |
-| 28 | `dataset.numeric_conditions.defaults` | Rules shared by numerical condition columns. |
-| 29 | `dataset.numeric_conditions.defaults.missing` | Here `strategy: error`; other strategies are `mean`, `median`, `constant`. |
-| 30 | `dataset.numeric_conditions.defaults.scaling` | `none`; alternatives `standard` and `minmax`, learned from training rows. |
-| 31 | `dataset.numeric_conditions.columns` | Per-source-column overrides; empty here because no numerical conditions are selected. |
-| 35 | `descriptors` | List of separate encoding candidates, not an instruction to concatenate candidates together. |
-| 36 | `descriptors[0].id` | Unique candidate ID, `morgan`; output paths use this identity. |
-| 37 | `descriptors[0].descriptor` | Encoding algorithm, `morgan`; select an implemented registry name. |
-| 38 | `descriptors[0].lifecycle` | `static_descriptor`; use the algorithm's supported lifecycle, not an arbitrary switch. |
-| 39 | `descriptors[0].mode` | `concat` joins the listed component encodings in order; accepted modes depend on the descriptor. |
-| 40 | `descriptors[0].columns` | Ordered source inputs used by this descriptor. |
-| 41 | `descriptors[0].params` | Descriptor-specific parameters; empty for Morgan, which exposes none in this YAML interface. |
-| 43 | `artifacts` | Feature-artifact locations. |
-| 44 | `artifacts.output_dir` | This task's `feature/` child; change with the task name. `train` additionally requires `input_manifest`. |
-| 46 | `models` | Selected model IDs; here only `rf`. |
-| 47 | `model_params` | Parameter sections for selected models only. |
-| 52 | `model_params.rf` | Settings for Random Forest. |
-| 53 | `model_params.rf.estimator` | Constructor parameters for the model factory. |
-| 54 | `model_params.rf.estimator.n_estimators` | `10` trees; a small engineering budget. |
-| 55 | `model_params.rf.estimator.max_depth` | `null`, so no explicit depth limit. |
-| 56 | `model_params.rf.estimator.min_samples_leaf` | `1`, minimum samples per leaf. |
-| 57 | `model_params.rf.estimator.max_features` | `1.0`, all available feature columns considered at a split. |
-| 58 | `model_params.rf.estimator.random_state` | Model seed `42`; distinct from the data-split seed. |
-| 59 | `model_params.rf.estimator.verbose` | Library verbosity, `0`. |
-| 66 | `hpo` | Container for optional model-parameter search. |
-| 67 | `hpo.enabled` | `false`; no search. A disabled HPO block accepts only `enabled`. |
-| 86 | `evaluation` | Container for training/held-out membership rules. |
-| 91 | `evaluation.protocol` | `outer_kfold`, the ordinary random-CV route. |
-| 92 | `evaluation.n_splits` | `2` folds; integer at least 2 and no more than valid rows. |
-| 93 | `evaluation.n_repeats` | `1` complete CV repeat; integer at least 1. |
-| 94 | `evaluation.shuffle` | `true`; shuffle rows before ordinary KFold. |
-| 95 | `evaluation.seed` | Split seed `42`; does not specify arbitrary member IDs. |
-| 97 | `outputs` | Result locations and report settings. |
-| 98 | `outputs.root` | Task root: this smoke test uses `result/example/yonod_schema2_smoke/`; use `result/<task_name>/` for your own tasks. |
-| 99 | `outputs.report_formats` | Both `html` and `markdown`; retain both for normal use. |
-| 100 | `outputs.diagnostics` | Optional training-versus-held-out diagnostic settings. |
-| 101 | `outputs.diagnostics.enabled` | `true`; enable diagnostics without changing the evaluation membership. |
-| 102 | `outputs.diagnostics.save_train_predictions` | `false`; whether to save per-record training predictions. It cannot be true while diagnostics are disabled. |
-| 103 | `metadata` | Human notes, not model input. |
-| 104 | `metadata.notes` | Explains the artificial smoke fixture and task isolation. Replace with your provenance and purpose. |
+| 15 | `schema_version` | Keep the supported schema version `"2.0"`. |
+| 16 | `project_name` | Give each task a unique name and matching output paths. |
+| 17 | `stage` | This example runs `all`. Select `features`, `train`, `all` or `benchmark` for your task. |
+| 19 | `dataset` | Container for the input table and column contracts. |
+| 20 | `dataset.path` | Replace the fixture path with the path to your input CSV. |
+| 21 | `dataset.sample_id_col` | Stable, nonempty, unique record-ID column. |
+| 25 | `dataset.smiles_preprocessing` | Molecular input policy. Omitting the entire block selects legacy behavior with a warning. |
+| 26 | `dataset.smiles_preprocessing.mode` | `canonical` generates canonical isomeric SMILES. `legacy` preserves the previous processing rules. Prediction restores the saved model policy. |
+| 36 | `dataset.column_roles` | Container assigning columns their purposes. |
+| 37 | `dataset.column_roles.label` | Numerical target required for training and scoring. |
+| 38 | `dataset.column_roles.reactants` | Reactant structure column list. |
+| 39 | `dataset.column_roles.products` | Product structure columns, empty in this example. |
+| 40 | `dataset.column_roles.others` | Other molecular structure columns, empty here. |
+| 41 | `dataset.column_roles.conditions` | Ordered numerical condition columns, empty here. |
+| 42 | `dataset.column_roles.categoricals` | Categorical input columns, for an explicitly selected encoding. |
+| 48 | `dataset.numeric_conditions` | Container for numerical preprocessing declarations. |
+| 49 | `dataset.numeric_conditions.defaults` | Rules shared by numerical condition columns. |
+| 50 | `dataset.numeric_conditions.defaults.missing` | The example uses `strategy: error`. Alternatives are `mean`, `median` and `constant`. |
+| 51 | `dataset.numeric_conditions.defaults.scaling` | The example uses `none`. Both `standard` and `minmax` learn from training rows only. |
+| 52 | `dataset.numeric_conditions.columns` | Overrides for each source column. Empty here because this example has no numerical conditions. |
+| 56 | `descriptors` | List of separate encoding candidates, not an instruction to concatenate candidates together. |
+| 57 | `descriptors[0].id` | Unique candidate ID (`morgan`) used in output paths. |
+| 58 | `descriptors[0].descriptor` | Choose a registered encoding algorithm such as `morgan`. |
+| 59 | `descriptors[0].lifecycle` | Use the lifecycle supported by the descriptor, here `static_descriptor`. |
+| 60 | `descriptors[0].mode` | `concat` joins component encodings in column order. Supported modes depend on the descriptor. |
+| 61 | `descriptors[0].columns` | Ordered source inputs used by this descriptor. |
+| 62 | `descriptors[0].params` | Morgan exposes no configurable parameters here. Keep this mapping empty. |
+| 64 | `artifacts` | Feature-artifact locations. |
+| 65 | `artifacts.output_dir` | Update the task’s `feature/` path when changing the task name. The `train` stage also requires `input_manifest`. |
+| 67 | `models` | The example selects only `rf`. |
+| 68 | `model_params` | Parameter sections for selected models only. |
+| 73 | `model_params.rf` | Settings for Random Forest. |
+| 74 | `model_params.rf.estimator` | Constructor parameters for the model factory. |
+| 75 | `model_params.rf.estimator.n_estimators` | The example uses `10` trees for a quick smoke test. |
+| 76 | `model_params.rf.estimator.max_depth` | `null`, so no explicit depth limit. |
+| 77 | `model_params.rf.estimator.min_samples_leaf` | `1`, minimum samples per leaf. |
+| 78 | `model_params.rf.estimator.max_features` | `1.0`, all available feature columns considered at a split. |
+| 79 | `model_params.rf.estimator.random_state` | Model seed `42`. The data split has its own seed. |
+| 80 | `model_params.rf.estimator.verbose` | Library verbosity, `0`. |
+| 87 | `hpo` | Container for optional model-parameter search. |
+| 88 | `hpo.enabled` | `false` disables the search. A disabled HPO block accepts only `enabled`. |
+| 107 | `evaluation` | Container for training/held-out membership rules. |
+| 112 | `evaluation.protocol` | `outer_kfold`, the ordinary random-CV route. |
+| 113 | `evaluation.n_splits` | The example uses `2` folds. Choose an integer between 2 and the number of valid rows. |
+| 114 | `evaluation.n_repeats` | The example uses `1` complete CV repeat. Choose a positive integer. |
+| 115 | `evaluation.shuffle` | `true` shuffles rows before ordinary KFold. |
+| 116 | `evaluation.seed` | The split uses seed `42`. Use a manifest for a fixed membership list. |
+| 118 | `outputs` | Result locations and report settings. |
+| 119 | `outputs.root` | The smoke test writes to `result/example/yonod_schema2_smoke/`. Use `result/<task_name>/` for your own tasks. |
+| 120 | `outputs.report_formats` | Keep both `html` and `markdown` for normal use. |
+| 125 | `outputs.diagnostics` | Optional training-versus-held-out diagnostic settings. |
+| 126 | `outputs.diagnostics.enabled` | `true` enables diagnostics and keeps the existing split membership. |
+| 127 | `outputs.diagnostics.save_train_predictions` | `false` omits per-record training predictions. Saving them requires diagnostics to be enabled. |
+| 128 | `metadata` | Human-readable notes excluded from model inputs. |
+| 129 | `metadata.notes` | Explains the artificial smoke fixture and task isolation. Replace with your provenance and purpose. |
 
 - Blank lines only improve readability.
 - Full-line `#` comments and text after `#` are not executed.
-- Lines 1 to 7 explain launch locations; 22 to 26 explain numerical conditions; 33 to 34 explain candidates and lifecycles; 48 to 51 explain model sections and resources; 61 to 65 explain HPO scope; 68 to 84 contain an inactive HPO example; 87 to 90 explain protocol selection.
+- The opening comments cover modeling and prediction. The `dataset` comments explain compatibility, prepared data mappings, external audits and numerical conditions. Other sections describe descriptor lifecycles, model settings, resources, optional searches, evaluation protocols and report ranking.
 - The commented HPO fields are covered below.
 - Do not uncomment a second `hpo` key beside the existing one: duplicate YAML keys are rejected.
 
@@ -1074,7 +1076,7 @@ python yonod.py --config example.yaml
 | `chemical_vae.backend` | `pytorch`; only `pytorch` accepted | Selects the supported frozen-encoder backend; this is not an alternative-backend switch. |
 | `chemical_vae.device` | `cpu`; a valid PyTorch device string | Execution device, such as `cpu` or `cuda`. CUDA must actually be available. |
 | `chemical_vae.batch_size` | `64`; positive integer | Encoder inference batch size. |
-| `chemical_vae.input_preprocessing` | `identity`; only `identity` accepted | Preserves the input text; no salt splitting, canonicalization or truncation. |
+| `chemical_vae.input_preprocessing` | Only `identity` is supported | The encoder receives text after the dataset's molecular preprocessing. It performs no further canonicalization, salt splitting or truncation. |
 | `chemical_vae.output` | `z_mean_sample`; only `z_mean_sample` accepted | Uses raw deterministic encoder means, without sampling or normalization. Current verified assets require maximum input length 120 and output width 196; these are asset-contract limits, not YAML knobs. |
 | `ohe.missing_policy` | `as_category`; `as_category`, `zero_block` or `error` | Encode a missing-value token as a category, force the corresponding block to zero, or reject missing values. A missing category absent from training is still unknown at evaluation. |
 | `ohe.dtype` | `float32`; `float32` or `float64` | Output matrix type. |

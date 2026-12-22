@@ -253,7 +253,7 @@ Windows 命令说明操作方法，不能据此认定各后端通过了 Windows 
 
 - 每行放一条反应记录，保留表头，并为记录准备稳定、非空且唯一的编号，例如 `record-001`。
 - 不要把编号作为模型输入。
-- 避免单独使用 `001`、`NA` 等可能在读取时改变含义的编号；需要改编号时保留原编号对应表。
+- 生成器按文本保留 `001`、`NA` 等编号。先核对导出的 CSV，表格软件可能已在保存前改写编号。
 - Excel中使用“另存为”选择CSV UTF-8，直接把 `.xlsx` 后缀改为 `.csv` 不会转换文件格式。
 
 - 参考产率必须是数值，并统一尺度，例如始终用 `0.80` 表示80%，或始终用 `80` 表示80%。
@@ -350,7 +350,7 @@ Copy-Item example.yaml config\my_reaction.yaml
 
 `canonical` 逐列用 RDKit 生成规范异构 SMILES。例如，`CCO`、`OCC` 与 `C(C)O` 的编码输入相同，三条实验记录和各自的 ID 仍然保留。点分隔盐、形式电荷、同位素、原子映射和已声明的立体化学都会保留。程序不脱盐、不中和、不转换互变异构体，也不交换列或改变指纹手性参数。OHE 仅对明确兼具分子角色的列应用该转换。普通类别和分组键保持原有语义。
 
-- 每个训练就绪的分子列填写一个完整 SMILES。可选组分缺失时留空。字面 `NA` 仍须通过分子解析。解析或编码失败时按报错定位文件、行、样本和列。序列编码器仍有字符和长度限制。
+- 每个训练就绪的分子列填写一个完整 SMILES。可选组分缺失时留空。`canonical` 下，分子字段中的字面 `NA` 仍须通过解析。解析或编码失败时按报错定位文件、行、样本和列。序列编码器仍有字符和长度限制。
 - 保留原始 CSV、生成器的映射文件和准备表。`feature/docs/smiles_audit.csv` 关联源单元格、片段序号、实际输入和状态。后续修订可能使用带摘要后缀的文件名，具体文件及摘要以清单为准。仅有准备表时，只能追溯至所提交的表。
 - `train` 核验所给特征清单，不重算描述符。仅更正标签时，可复用核验通过的静态特征。特征不兼容时，用新任务执行 `features` 或 `all`。报告按实际划分分别统计单列与有序组合的交集。仅凭结构重叠无法判定泄漏。
 
@@ -639,70 +639,72 @@ python -u .\yonod.py
 ### 逐行理解 example.yaml
 
 - [example.yaml](example.yaml) 是唯一完整 YAML 规范。
-- 下表对应当前104行文件中的每条有效非空行，用完整字段路径说明其含义。
+- 下表按当前文件的行号列出所有生效字段的完整路径和含义。
 - 缩进表示从属层级；`-` 表示列表项，`[]` 是空列表，`{}` 是空映射，`null` 是空值，`true`/`false` 是布尔值。
 - 缩进用空格，不用制表符。
 - 修改格式规范后，行号也会变化。
 
 | 行号 | 完整字段路径 | 含义与可调整内容 |
 | --- | --- | --- |
-| 8 | `schema_version` | `"2.0"`，保持运行器支持的版本。 |
-| 9 | `project_name` | 任务名；新任务使用新名字及对应独立输出路径。 |
-| 10 | `stage` | 当前 `all`；按所需流程选择 `features`、`train`、`all` 或 `benchmark`。 |
-| 12 | `dataset` | 数据表与列契约的容器。 |
-| 13 | `dataset.path` | 冒烟测试的人工数据 CSV 路径；改为自己的输入表。 |
-| 14 | `dataset.sample_id_col` | 稳定、非空、唯一的记录编号列。 |
-| 15 | `dataset.column_roles` | 声明每列用途的容器。 |
-| 16 | `dataset.column_roles.label` | 数值参考目标；建模与评分时必需。 |
-| 17 | `dataset.column_roles.reactants` | 反应物结构列列表。 |
-| 18 | `dataset.column_roles.products` | 产物结构列列表；本例为空。 |
-| 19 | `dataset.column_roles.others` | 其他分子结构列；本例为空。 |
-| 20 | `dataset.column_roles.conditions` | 按顺序输入的数值条件列；本例为空。 |
-| 21 | `dataset.column_roles.categoricals` | 显式选择相应编码时使用的类别列。 |
-| 27 | `dataset.numeric_conditions` | 数值预处理声明的容器。 |
-| 28 | `dataset.numeric_conditions.defaults` | 各数值条件共用的规则。 |
-| 29 | `dataset.numeric_conditions.defaults.missing` | 当前 `strategy: error`；也支持 `mean`、`median`、`constant`。 |
-| 30 | `dataset.numeric_conditions.defaults.scaling` | 当前 `none`；可选 `standard`、`minmax`，只从训练行学习。 |
-| 31 | `dataset.numeric_conditions.columns` | 按源列逐项覆盖；本例无数值条件，因此为空。 |
-| 35 | `descriptors` | 独立编码候选的列表；多个候选不会自动合成一个编码。 |
-| 36 | `descriptors[0].id` | 当前候选唯一标识 `morgan`，用于输出身份。 |
-| 37 | `descriptors[0].descriptor` | 算法名称 `morgan`；使用已实现的注册名。 |
-| 38 | `descriptors[0].lifecycle` | `static_descriptor`；按算法支持的生命周期填写，不能任意切换。 |
-| 39 | `descriptors[0].mode` | `concat` 按顺序拼接所选组分编码；合法模式取决于算法。 |
-| 40 | `descriptors[0].columns` | 该编码使用的源列及顺序。 |
-| 41 | `descriptors[0].params` | 编码专属参数；Morgan 的当前 YAML 接口没有可调参数，保持空映射。 |
-| 43 | `artifacts` | 特征产物位置。 |
-| 44 | `artifacts.output_dir` | 当前任务的 `feature/` 子目录，随任务名同步修改；`train` 另需 `input_manifest`。 |
-| 46 | `models` | 选择模型标识；本例只有 `rf`。 |
-| 47 | `model_params` | 仅为所选模型声明参数节。 |
-| 52 | `model_params.rf` | 随机森林设置。 |
-| 53 | `model_params.rf.estimator` | 送入模型工厂的构造参数。 |
-| 54 | `model_params.rf.estimator.n_estimators` | `10` 棵树，仅为轻量工程预算。 |
-| 55 | `model_params.rf.estimator.max_depth` | `null`，不显式限制深度。 |
-| 56 | `model_params.rf.estimator.min_samples_leaf` | `1`，每叶最少样本数。 |
-| 57 | `model_params.rf.estimator.max_features` | `1.0`，分裂时考虑全部输入特征列。 |
-| 58 | `model_params.rf.estimator.random_state` | 模型种子 `42`，与数据划分种子是不同参数。 |
-| 59 | `model_params.rf.estimator.verbose` | 模型库输出级别 `0`。 |
-| 66 | `hpo` | 可选模型参数搜索容器。 |
-| 67 | `hpo.enabled` | `false`，不搜索；关闭时 HPO 节只接受 `enabled`。 |
-| 86 | `evaluation` | 训练/留出成员规则的容器。 |
-| 91 | `evaluation.protocol` | `outer_kfold`，普通随机交叉验证路线。 |
-| 92 | `evaluation.n_splits` | `2` 折；整数至少为2，且不超过有效行数。 |
-| 93 | `evaluation.n_repeats` | 完整交叉验证 `1` 轮；整数至少为1。 |
-| 94 | `evaluation.shuffle` | `true`，普通 KFold 前打乱记录。 |
-| 95 | `evaluation.seed` | 划分种子 `42`，不能代替具体成员名单。 |
-| 97 | `outputs` | 结果位置与报告设置。 |
-| 98 | `outputs.root` | 任务根目录：本冒烟测试使用 `result/example/yonod_schema2_smoke/`；自己的任务使用 `result/<task_name>/`。 |
-| 99 | `outputs.report_formats` | 同时生成 `html` 和 `markdown`，日常使用保留两种。 |
-| 100 | `outputs.diagnostics` | 可选训练与留出效果诊断设置。 |
-| 101 | `outputs.diagnostics.enabled` | `true`，启用诊断，不改变划分成员。 |
-| 102 | `outputs.diagnostics.save_train_predictions` | `false`，是否保存逐条训练预测；诊断关闭时不能设为真。 |
-| 103 | `metadata` | 人工说明，不作为模型输入。 |
-| 104 | `metadata.notes` | 说明人工 fixture 和独立任务约定；可替换为自己的来源与研究目的。 |
+| 15 | `schema_version` | `"2.0"`，保持运行器支持的版本。 |
+| 16 | `project_name` | 任务名。新任务使用新名字及对应独立输出路径。 |
+| 17 | `stage` | 当前 `all`。按所需流程选择 `features`、`train`、`all` 或 `benchmark`。 |
+| 19 | `dataset` | 数据表与列契约的容器。 |
+| 20 | `dataset.path` | 冒烟测试的人工数据 CSV 路径。改为自己的输入表。 |
+| 21 | `dataset.sample_id_col` | 稳定、非空、唯一的记录编号列。 |
+| 25 | `dataset.smiles_preprocessing` | 声明分子输入策略。整个块缺省时提示并使用兼容模式。 |
+| 26 | `dataset.smiles_preprocessing.mode` | `canonical` 生成规范异构 SMILES。`legacy` 沿用原处理规则。预测按模型保存的规则处理。 |
+| 36 | `dataset.column_roles` | 声明每列用途的容器。 |
+| 37 | `dataset.column_roles.label` | 数值参考目标。建模与评分时必需。 |
+| 38 | `dataset.column_roles.reactants` | 反应物结构列列表。 |
+| 39 | `dataset.column_roles.products` | 产物结构列列表。本例为空。 |
+| 40 | `dataset.column_roles.others` | 其他分子结构列。本例为空。 |
+| 41 | `dataset.column_roles.conditions` | 按顺序输入的数值条件列。本例为空。 |
+| 42 | `dataset.column_roles.categoricals` | 显式选择相应编码时使用的类别列。 |
+| 48 | `dataset.numeric_conditions` | 数值预处理声明的容器。 |
+| 49 | `dataset.numeric_conditions.defaults` | 各数值条件共用的规则。 |
+| 50 | `dataset.numeric_conditions.defaults.missing` | 当前 `strategy: error`。也支持 `mean`、`median`、`constant`。 |
+| 51 | `dataset.numeric_conditions.defaults.scaling` | 当前 `none`。可选 `standard`、`minmax`，只从训练行学习。 |
+| 52 | `dataset.numeric_conditions.columns` | 按源列逐项覆盖。本例无数值条件，因此为空。 |
+| 56 | `descriptors` | 独立编码候选的列表。多个候选不会自动合成一个编码。 |
+| 57 | `descriptors[0].id` | 当前候选唯一标识 `morgan`，用于输出身份。 |
+| 58 | `descriptors[0].descriptor` | 算法名称 `morgan`。使用已实现的注册名。 |
+| 59 | `descriptors[0].lifecycle` | `static_descriptor`。按算法支持的生命周期填写，不能任意切换。 |
+| 60 | `descriptors[0].mode` | `concat` 按顺序拼接所选组分编码。合法模式取决于算法。 |
+| 61 | `descriptors[0].columns` | 该编码使用的源列及顺序。 |
+| 62 | `descriptors[0].params` | 编码专属参数。Morgan 的当前 YAML 接口没有可调参数，保持空映射。 |
+| 64 | `artifacts` | 特征产物位置。 |
+| 65 | `artifacts.output_dir` | 当前任务的 `feature/` 子目录，随任务名同步修改。`train` 另需 `input_manifest`。 |
+| 67 | `models` | 选择模型标识。本例只有 `rf`。 |
+| 68 | `model_params` | 仅为所选模型声明参数节。 |
+| 73 | `model_params.rf` | 随机森林设置。 |
+| 74 | `model_params.rf.estimator` | 送入模型工厂的构造参数。 |
+| 75 | `model_params.rf.estimator.n_estimators` | `10` 棵树，仅为轻量工程预算。 |
+| 76 | `model_params.rf.estimator.max_depth` | `null`，不显式限制深度。 |
+| 77 | `model_params.rf.estimator.min_samples_leaf` | `1`，每叶最少样本数。 |
+| 78 | `model_params.rf.estimator.max_features` | `1.0`，分裂时考虑全部输入特征列。 |
+| 79 | `model_params.rf.estimator.random_state` | 模型种子 `42`，与数据划分种子是不同参数。 |
+| 80 | `model_params.rf.estimator.verbose` | 模型库输出级别 `0`。 |
+| 87 | `hpo` | 可选模型参数搜索容器。 |
+| 88 | `hpo.enabled` | `false`，不搜索。关闭时 HPO 节只接受 `enabled`。 |
+| 107 | `evaluation` | 训练/留出成员规则的容器。 |
+| 112 | `evaluation.protocol` | `outer_kfold`，普通随机交叉验证路线。 |
+| 113 | `evaluation.n_splits` | `2` 折。整数至少为2，且不超过有效行数。 |
+| 114 | `evaluation.n_repeats` | 完整交叉验证 `1` 轮。整数至少为1。 |
+| 115 | `evaluation.shuffle` | `true`，普通 KFold 前打乱记录。 |
+| 116 | `evaluation.seed` | 划分种子 `42`，不能代替具体成员名单。 |
+| 118 | `outputs` | 结果位置与报告设置。 |
+| 119 | `outputs.root` | 本冒烟测试的输出根目录为 `result/example/yonod_schema2_smoke/`。自己的任务使用 `result/<task_name>/`。 |
+| 120 | `outputs.report_formats` | 同时生成 `html` 和 `markdown`，日常使用保留两种。 |
+| 125 | `outputs.diagnostics` | 可选训练与留出效果诊断设置。 |
+| 126 | `outputs.diagnostics.enabled` | `true`，启用诊断，不改变划分成员。 |
+| 127 | `outputs.diagnostics.save_train_predictions` | `false`，是否保存逐条训练预测。诊断关闭时不能设为真。 |
+| 128 | `metadata` | 人工说明，不作为模型输入。 |
+| 129 | `metadata.notes` | 说明人工 fixture 和独立任务约定。可替换为自己的来源与研究目的。 |
 
 - 空行只便于阅读。
 - 整行 `#` 注释及行末 `#` 后的文字不执行。
-- 第1至7行说明启动位置；22至26行说明数值条件；33至34行说明候选和生命周期；48至51行说明模型节与资源；61至65行说明 HPO 范围；68至84行是未启用的 HPO 示例；87至90行说明协议切换。
+- 文件开头说明建模和预测入口。`dataset` 内的注释解释兼容规则、准备表映射、外测审计及数值条件。各节注释还说明编码生命周期、模型参数、资源、可选搜索、协议切换与报告排名。
 - 注释中的 HPO 字段见后文。
 - 不能在原有 `hpo` 旁再取消注释另一份同名节，YAML 重复键会被拒绝。
 
@@ -1049,7 +1051,7 @@ python yonod.py --config example.yaml
 | `chemical_vae.backend` | `pytorch`；只接受 `pytorch` | 指定当前支持的冻结编码器后端，不能切换到其他后端。 |
 | `chemical_vae.device` | `cpu`；合法 PyTorch 设备字符串 | 执行设备，例如 `cpu` 或 `cuda`；请求 CUDA 时必须实际可用。 |
 | `chemical_vae.batch_size` | `64`；正整数 | 编码器推理批大小。 |
-| `chemical_vae.input_preprocessing` | `identity`；只接受 `identity` | 保留输入原文，不拆盐、不规范化结构、不截断。 |
+| `chemical_vae.input_preprocessing` | 仅支持 `identity` | 编码器接收数据集分子预处理后的文本，内部不再规范化、不拆盐、不截断。 |
 | `chemical_vae.output` | `z_mean_sample`；只接受 `z_mean_sample` | 使用未经采样或归一化的确定性编码器均值。当前已验证资产要求输入最大长度120、输出196维，这些是资产约束，不能通过 YAML 任意调整。 |
 | `ohe.missing_policy` | `as_category`；`as_category`、`zero_block` 或 `error` | 将缺失标记编码为类别、将对应块强制置零，或拒绝缺失。训练中未出现的缺失类别在检验时仍按未知类别处理。 |
 | `ohe.dtype` | `float32`；`float32` 或 `float64` | 输出矩阵的数据类型。 |

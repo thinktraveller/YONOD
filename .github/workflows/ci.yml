@@ -63,6 +63,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          import re
           import subprocess
           import sys
           import tempfile
@@ -87,6 +88,29 @@ jobs:
 
           def fingerprint(path):
               return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+          def field_lines(node, prefix=""):
+              # A flow-style mapping or list is documented on its parent's line.
+              if isinstance(node, yaml.MappingNode) and not node.flow_style:
+                  for key, value in node.value:
+                      path = prefix + "." + key.value if prefix else key.value
+                      yield key.start_mark.line + 1, path
+                      yield from field_lines(value, path)
+              elif isinstance(node, yaml.SequenceNode) and not node.flow_style:
+                  for index, child in enumerate(node.value):
+                      yield from field_lines(child, f"{prefix}[{index}]")
+
+
+          def validate_readme_indexes(root_yaml):
+              fields = list(field_lines(yaml.compose(root_yaml, Loader=yaml.SafeLoader)))
+              for filename in ("README.md", "README.zh-CN.md"):
+                  text = (ROOT / filename).read_text(encoding="utf-8")
+                  tables = [block for block in text.split("\n\n") if "| `schema_version` |" in block]
+                  check(len(tables) == 1, filename + ": example.yaml field table")
+                  rows = re.findall(r"^\| (\d+) \| `([^`]+)` \|", tables[0], flags=re.M)
+                  check([(int(line), path) for line, path in rows] == fields,
+                        filename + ": current example.yaml field paths and line numbers")
 
 
           def validate_config(relative):
@@ -129,6 +153,7 @@ jobs:
               for relative in CONFIGS:
                   validate_config(relative)
               root_yaml = (ROOT / "example.yaml").read_text(encoding="utf-8")
+              validate_readme_indexes(root_yaml)
               for name in ("fixed_split_test", "external_test"):
                   check("config/example/" + name + "/run.yaml" in root_yaml, "current root YAML navigation: " + name)
               for probe in ("result/example/random_split_test/metrics.csv", "result/example/fixed_split_test/docs/predictions/a.parquet", "result/example/external_test/report/report.html", "result/example/yonod_schema2_smoke/runs/model.joblib", "config/private_ci_task.yaml", "result/private_ci_task/model.joblib"):
